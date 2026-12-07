@@ -1,0 +1,621 @@
+"""Fine-tune multilingual E5 while retaining English retrieval behavior.
+
+For Colab, install with ``uv sync --extra eval --extra dev``; stage audited
+JSONL files on local storage for fast seeks and write checkpoints to ignored or
+external storage. For limited VRAM, try ``--batch-size 2 --grad-accum-steps 8``.
+Inputs must be leakage-cleared per docs/DATASETS.md §4; these scripts do not audit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import hashlib
+import json
+import math
+import random
+import sys
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.common import sha256_file, write_manifest  # noqa: E402
+
+E5_PREFIXES = ("query: ", "passage: ")
+PARALLEL_KEYS = frozenset(("id", "source_text", "target_text", "source"))
+
+
+def add_training_args(
+    parser: argparse.ArgumentParser, *, batch_size: int = 8, lr: float = 2e-5
+) -> None:
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=batch_size)
+    parser.add_argument("--grad-accum-steps", type=int, default=4)
+    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=lr)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto")
+    parser.add_argument("--data-manifest", type=Path)
+    parser.add_argument(
+        "--max-steps", type=int, help="cap total optimizer updates (scheduler length included)"
+    )
+    parser.add_argument("--log-every", type=int, default=100, help="optimizer steps per log line")
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    for name in ("epochs", "batch_size", "grad_accum_steps", "log_every"):
+        if getattr(args, name) <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.max_steps is not None and args.max_steps <= 0:
+        parser.error("--max-steps must be positive")
+    if not 3 <= args.max_length <= 512:
+        parser.error("--max-length must be in [3, 512]")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("--lr must be positive and finite")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        parser.error("--weight-decay must be finite and nonnegative")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be nonnegative")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        parser.error(f"output directory is not empty: {args.output_dir}")
+
+
+def prepare_training(device_arg: str, precision_arg: str, seed: int):
+    try:
+        import torch
+    except ImportError as exc:
+        raise SystemExit(
+            "Install training dependencies with `uv sync --extra eval --extra dev`."
+        ) from exc
+    if device_arg == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA was requested but is unavailable")
+    device = torch.device("cuda" if device_arg != "cpu" and torch.cuda.is_available() else "cpu")
+    precision = "fp32"
+    if precision_arg == "bf16":
+        if (
+            device.type != "cuda"
+            or torch.cuda.get_device_capability(device)[0] < 8
+            or not torch.cuda.is_bf16_supported()
+        ):
+            raise ValueError("bf16 requires a supported CUDA GPU")
+        precision = "bf16"
+    elif precision_arg == "auto" and device.type == "cuda":
+        if torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported():
+            precision = "bf16"
+        else:
+            print("bf16 autocast unavailable; using fp32 precision")
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    def autocast():
+        return (
+            torch.autocast("cuda", dtype=torch.bfloat16) if precision == "bf16" else nullcontext()
+        )
+
+    return device, precision, autocast
+
+
+class JsonlData:
+    def __init__(self, path: Path, schema: str):
+        self.path = path.expanduser().resolve()
+        self.handle = self.path.open("rb")
+        self.offsets = array.array("Q")
+        self.digest = hashlib.sha256()
+        self.sources: Counter[str] = Counter()
+        self.row_sources = array.array("I")
+        source_codes: dict[str, int] = {}
+        self.langs: Counter[str] = Counter()
+        self.schema = schema
+        line_no = 0
+        try:
+            while True:
+                offset = self.handle.tell()
+                raw = self.handle.readline()
+                if not raw:
+                    break
+                line_no += 1
+                self.digest.update(raw)
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"{self.path}:{line_no}: invalid JSON/UTF-8: {exc}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{self.path}:{line_no}: record must be an object")
+                ident = obj.get("id")
+                if not (
+                    (isinstance(ident, str) and ident.strip())
+                    or (isinstance(ident, int) and not isinstance(ident, bool))
+                ):
+                    raise ValueError(
+                        f"{self.path}:{line_no}: id must be a nonempty string or integer"
+                    )
+                src = obj.get("source")
+                if not isinstance(src, str) or not src.strip():
+                    if schema == "anchor":
+                        src = "anchor"
+                    else:
+                        raise ValueError(f"{self.path}:{line_no}: source must be a nonblank string")
+                if schema == "parallel" and set(obj) != PARALLEL_KEYS:
+                    raise ValueError(
+                        f"{self.path}:{line_no}: parallel records must have exactly "
+                        "id, source_text, target_text, source"
+                    )
+                keys = {
+                    "text": ("text",),
+                    "anchor": ("text",),
+                    "contrastive": ("query", "positive", "lang"),
+                    "parallel": ("source_text", "target_text"),
+                }[schema]
+                for key in keys:
+                    if not isinstance(obj.get(key), str) or not obj[key].strip():
+                        raise ValueError(f"{self.path}:{line_no}: {key} must be a nonblank string")
+                if schema == "contrastive" and (
+                    not isinstance(obj.get("negatives"), list)
+                    or any(not isinstance(x, str) or not x.strip() for x in obj["negatives"])
+                ):
+                    raise ValueError(
+                        f"{self.path}:{line_no}: negatives must be a list of nonblank strings"
+                    )
+                self.offsets.append(offset)
+                self.sources[src] += 1
+                self.row_sources.append(source_codes.setdefault(src, len(source_codes)))
+                if isinstance(obj.get("lang"), str):
+                    self.langs[obj["lang"]] += 1
+        except BaseException:
+            self.handle.close()
+            raise
+        if not self.offsets:
+            self.handle.close()
+            raise ValueError(f"{self.path}: no data records")
+        self.provenance = {
+            "path": str(self.path),
+            "sha256": self.digest.hexdigest(),
+            "records": len(self.offsets),
+            "source_counts": dict(self.sources),
+        }
+        if self.langs:
+            self.provenance["lang_counts"] = dict(self.langs)
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def get(self, indexes):
+        result = []
+        for i in indexes:
+            self.handle.seek(self.offsets[i])
+            result.append(json.loads(self.handle.readline().decode("utf-8")))
+        return result
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+
+def open_jsonl(path: Path, *, schema: str) -> JsonlData:
+    if schema not in ("text", "anchor", "contrastive", "parallel"):
+        raise ValueError(f"unknown JSONL schema: {schema}")
+    return JsonlData(path, schema)
+
+
+def _manifest(args):
+    if args.data_manifest is None:
+        return None
+    raw = args.data_manifest.read_bytes()
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError("data manifest must be a JSON object")
+    return {"manifest": obj, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def hyperparameters(args: argparse.Namespace) -> dict[str, Any]:
+    """Serialize CLI arguments, converting filesystem paths to JSON strings."""
+    return {
+        key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
+    }
+
+
+def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
+    try:
+        import torch
+        from huggingface_hub import hf_hub_download
+        from transformers import AutoModel, AutoTokenizer
+    except ImportError as exc:
+        raise SystemExit(
+            "Install training dependencies with `uv sync --extra eval --extra dev`."
+        ) from exc
+    path = Path(model_id).expanduser()
+    resolved_revision = revision
+    local = path.is_dir()
+    if local:
+        model_id = str(path.resolve())
+    elif path.is_absolute() or model_id.startswith(("./", "../")):
+        raise FileNotFoundError(f"local model does not exist: {path}")
+    else:
+        config_path = Path(hf_hub_download(model_id, "config.json", revision=revision))
+        resolved_revision = config_path.parent.name
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id, revision=resolved_revision if not local else None
+    )
+    model = AutoModel.from_pretrained(
+        model_id, revision=resolved_revision if not local else None, add_pooling_layer=False
+    )
+    model.to(device=device, dtype=torch.float32)
+    if local:
+        root = Path(model_id)
+        files = sorted(
+            p
+            for p in root.iterdir()
+            if p.is_file()
+            and (
+                p.name in {"config.json", "training_manifest.json"}
+                or p.name.startswith(("tokenizer", "special_tokens_map", "vocab", "merges"))
+                or p.name in {"model.safetensors", "pytorch_model.bin"}
+                or (
+                    p.name.startswith("model-")
+                    and p.name.endswith((".safetensors", ".safetensors.index.json"))
+                )
+                or (
+                    p.name.startswith("pytorch_model-")
+                    and p.name.endswith((".bin", ".bin.index.json"))
+                )
+            )
+        )
+        provenance = {"path": model_id, "files": {p.name: sha256_file(p) for p in files}}
+    else:
+        provenance = {"model_id": model_id, "revision": resolved_revision}
+    return model, tokenizer, provenance
+
+
+def encode_texts(model, tokenizer, texts, *, device, max_length):
+    from src.bangla_embeddings.student import mean_pool_and_normalize
+
+    length = min(max_length, tokenizer.model_max_length)
+    inputs = tokenizer(
+        texts,
+        padding=True,
+        truncation=True,
+        max_length=length,
+        return_attention_mask=True,
+        return_token_type_ids=False,
+        return_tensors="pt",
+    )
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    return mean_pool_and_normalize(model(**inputs).last_hidden_state, inputs["attention_mask"])
+
+
+def mine_negatives(rows, max_negatives):
+    """Return batch-unique negatives for InfoNCE and each row's own (row, negative) edges.
+
+    A negative already claimed by an earlier row stays once in the InfoNCE pool, but every
+    row that lists it keeps its edge. Negatives equal to any batch positive are dropped.
+    """
+    positives = {r["positive"] for r in rows}
+    index: dict[str, int] = {}
+    negatives: list[str] = []
+    edges: list[tuple[int, int]] = []
+    if max_negatives == 0:
+        return negatives, edges
+    for row_index, row in enumerate(rows):
+        accepted = 0
+        own: set[int] = set()
+        for text in row.get("negatives", []):
+            if text in positives:
+                continue
+            if text not in index:
+                index[text] = len(negatives)
+                negatives.append(text)
+                accepted += 1
+            if index[text] not in own:
+                own.add(index[text])
+                edges.append((row_index, index[text]))
+            if accepted >= max_negatives:
+                break
+    return negatives, edges
+
+
+def contrastive_batch_loss(
+    model,
+    tokenizer,
+    rows,
+    *,
+    device,
+    max_length,
+    temperature,
+    max_negatives,
+    prefixes=("", ""),
+    teacher=None,
+    margin_mse_weight=0.0,
+):
+    """InfoNCE over in-batch positives and mined negatives, plus optional teacher margins.
+
+    ``teacher`` is an optional frozen ``(model, tokenizer)`` pair that always encodes with E5
+    ``query: ``/``passage: `` prefixes; its detached cosine margins on each row's own
+    negatives supervise the model's margins, scaled by ``margin_mse_weight``. Batches
+    without negatives use InfoNCE only.
+    """
+    import torch
+
+    from src.bangla_embeddings.losses import info_nce_loss, margin_mse_loss
+
+    negatives, edges = mine_negatives(rows, max_negatives)
+    passages = [r["positive"] for r in rows] + negatives
+
+    def encode(enc_model, enc_tokenizer, query_prefix, passage_prefix):
+        q = encode_texts(
+            enc_model,
+            enc_tokenizer,
+            [query_prefix + r["query"] for r in rows],
+            device=device,
+            max_length=max_length,
+        )
+        p = encode_texts(
+            enc_model,
+            enc_tokenizer,
+            [passage_prefix + t for t in passages],
+            device=device,
+            max_length=max_length,
+        )
+        return q, p
+
+    q, p = encode(model, tokenizer, *prefixes)
+    loss = info_nce_loss(
+        q, p[: len(rows)], p[len(rows) :] if negatives else None, temperature=temperature
+    )
+    if teacher is None or not edges:
+        return loss
+    with torch.no_grad():
+        teacher_q, teacher_p = encode(teacher[0], teacher[1], *E5_PREFIXES)
+    row_ix = torch.tensor([r for r, _ in edges], device=q.device)
+    neg_ix = torch.tensor([len(rows) + n for _, n in edges], device=q.device)
+
+    def cosines(query, passage):
+        query = query.float()[row_ix]
+        passage = passage.float()
+        return (query * passage[row_ix]).sum(-1), (query * passage[neg_ix]).sum(-1)
+
+    return loss + margin_mse_weight * margin_mse_loss(
+        *cosines(q, p), *cosines(teacher_q, teacher_p)
+    )
+
+
+def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.array:
+    """Return ``size`` row indexes with sources drawn uniformly, round-robin per cycle.
+
+    Each cycle visits every source once in a freshly shuffled order; rows come from
+    shuffled per-source pools that reshuffle when exhausted.
+    """
+    pools: dict[int, array.array] = {}
+    for index, source in enumerate(row_sources):
+        pools.setdefault(source, array.array("Q")).append(index)
+    names = sorted(pools)
+    for pool in pools.values():
+        rng.shuffle(pool)
+    cursors = dict.fromkeys(names, 0)
+    order = array.array("Q")
+    while len(order) < size:
+        rng.shuffle(names)
+        for name in names[: size - len(order)]:
+            pool = pools[name]
+            if cursors[name] == len(pool):
+                rng.shuffle(pool)
+                cursors[name] = 0
+            order.append(pool[cursors[name]])
+            cursors[name] += 1
+    return order
+
+
+def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefix):
+    """Cache ``model``'s current anchor embeddings; return a per-batch retention loss."""
+    import torch
+
+    from src.bangla_embeddings.losses import english_retention_loss
+
+    device, _, autocast = runtime
+
+    def encode(ids):
+        texts = [prefix + r["text"] for r in anchors.get(ids)]
+        return encode_texts(model, tokenizer, texts, device=device, max_length=args.max_length)
+
+    cached = torch.empty((len(anchors), model.config.hidden_size), dtype=torch.float32)
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, len(anchors), args.batch_size):
+            ids = range(start, min(start + args.batch_size, len(anchors)))
+            with autocast():
+                cached[start : start + len(ids)].copy_(encode(ids).cpu())
+    cursor = 0
+
+    def retention(batch_rows: int):
+        nonlocal cursor
+        n = min(batch_rows, len(anchors))
+        ids = [(cursor + i) % len(anchors) for i in range(n)]
+        cursor = (cursor + n) % len(anchors)
+        return english_retention_loss(encode(ids), cached[ids].to(device))
+
+    return retention
+
+
+def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
+    import torch
+    from transformers import get_cosine_schedule_with_warmup
+
+    device, precision, autocast = runtime
+    batches = math.ceil(len(data) / args.batch_size)
+    updates_per_epoch = math.ceil(batches / args.grad_accum_steps)
+    total_updates = args.epochs * updates_per_epoch
+    if args.max_steps is not None:
+        total_updates = min(total_updates, args.max_steps)
+    if args.warmup_steps >= total_updates:
+        raise ValueError("--warmup-steps must be less than total optimizer updates")
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.lr, weight_decay=args.weight_decay, foreach=False
+    )
+    scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_updates)
+    rng = random.Random(args.seed)
+    steps = 0
+    final_loss = float("nan")
+    log_total = 0.0
+    log_rows = 0
+    model.to(device=device, dtype=torch.float32)
+    for epoch in range(args.epochs):
+        model.train()
+        if balance_sources:
+            order = balanced_source_order(data.row_sources, rng, len(data))
+        else:
+            order = array.array("Q", range(len(data)))
+            rng.shuffle(order)
+        epoch_total = 0.0
+        epoch_rows = 0
+        for start in range(0, len(order), args.batch_size * args.grad_accum_steps):
+            window = []
+            for off in range(
+                start,
+                min(len(order), start + args.batch_size * args.grad_accum_steps),
+                args.batch_size,
+            ):
+                window.append(order[off : off + args.batch_size])
+            window_rows = sum(map(len, window))
+            optimizer.zero_grad(set_to_none=True)
+            for indexes in window:
+                rows = data.get(indexes)
+                with autocast():
+                    loss = loss_fn(rows, indexes)
+                (loss * (len(rows) / window_rows)).backward()
+                epoch_total += float(loss.detach()) * len(rows)
+                log_total += float(loss.detach()) * len(rows)
+            epoch_rows += window_rows
+            log_rows += window_rows
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            steps += 1
+            if steps % args.log_every == 0:
+                print(
+                    f"step {steps}/{total_updates}: loss={log_total / log_rows:.6f} "
+                    f"lr={scheduler.get_last_lr()[0]:.3e}"
+                )
+                log_total = 0.0
+                log_rows = 0
+            if steps == total_updates:
+                break
+        final_loss = epoch_total / epoch_rows
+        print(
+            f"epoch {epoch + 1}/{args.epochs}: loss={final_loss:.6f} "
+            f"device={device} precision={precision}"
+        )
+        if steps == total_updates:
+            break
+    return steps, final_loss
+
+
+def save_checkpoint(
+    model, tokenizer, output_dir: Path, manifest: dict[str, Any], *, save_tokenizer=True
+):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(output_dir)
+    if save_tokenizer:
+        tokenizer.save_pretrained(output_dir)
+    write_manifest(output_dir / "training_manifest.json", manifest)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_training_args(parser, batch_size=4, lr=2e-5)
+    parser.add_argument("--train-data", type=Path, required=True)
+    parser.add_argument("--english-anchor", type=Path, required=True)
+    parser.add_argument("--model", default="intfloat/multilingual-e5-large")
+    parser.add_argument("--revision")
+    parser.add_argument("--english-retention-weight", type=float, default=0.1)
+    parser.add_argument("--temperature", type=float, default=0.05)
+    parser.add_argument("--max-negatives", type=int, default=2)
+    parser.add_argument(
+        "--balance-sources",
+        action="store_true",
+        help="sample sources uniformly (seeded) while keeping the epoch row count",
+    )
+    args = parser.parse_args(argv)
+    validate_args(parser, args)
+    if not math.isfinite(args.english_retention_weight) or args.english_retention_weight < 0:
+        parser.error("--english-retention-weight must be finite and nonnegative")
+    if not math.isfinite(args.temperature) or args.temperature <= 0:
+        parser.error("--temperature must be positive and finite")
+    if args.max_negatives < 0:
+        parser.error("--max-negatives must be nonnegative")
+    try:
+        import torch
+    except ImportError as exc:
+        raise SystemExit(
+            "Install training dependencies with `uv sync --extra eval --extra dev`."
+        ) from exc
+    runtime = prepare_training(args.device, args.precision, args.seed)
+    device = runtime[0]
+    model, tokenizer, model_info = load_hf(args.model, args.revision, device=device)
+    train = open_jsonl(args.train_data, schema="contrastive")
+    anchors = open_jsonl(args.english_anchor, schema="anchor")
+    manifest_data = _manifest(args)
+    retention = None
+    if args.english_retention_weight:
+        retention = make_anchor_retention(
+            model, tokenizer, anchors, args, runtime, prefix=E5_PREFIXES[1]
+        )
+
+    def loss_fn(rows, indexes):
+        loss = contrastive_batch_loss(
+            model,
+            tokenizer,
+            rows,
+            device=device,
+            max_length=args.max_length,
+            temperature=args.temperature,
+            max_negatives=args.max_negatives,
+            prefixes=E5_PREFIXES,
+        )
+        if retention is None:
+            return loss
+        return loss + args.english_retention_weight * retention(len(rows))
+
+    steps, final = run_training(
+        model, train, args, runtime, loss_fn, balance_sources=args.balance_sources
+    )
+    import transformers
+
+    manifest = {
+        "stage": "teacher",
+        "inputs": {
+            "train_data": train.provenance,
+            "english_anchor": anchors.provenance,
+            "data_manifest": manifest_data,
+        },
+        "models": {"teacher": model_info},
+        "hyperparameters": hyperparameters(args),
+        "runtime": {
+            "device": str(device),
+            "precision": runtime[1],
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+        },
+        "optimizer_steps": steps,
+        "final_loss": final,
+    }
+    save_checkpoint(model, tokenizer, args.output_dir, manifest)
+    train.handle.close()
+    anchors.handle.close()
+
+
+if __name__ == "__main__":
+    main()

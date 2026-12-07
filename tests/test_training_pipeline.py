@@ -1,0 +1,613 @@
+"""Offline tests for the compact student training pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME
+
+
+def _student():
+    from src.bangla_embeddings.student import STUDENT_PRESETS
+
+    return STUDENT_PRESETS
+
+
+def _export(path: Path, *, mask: bool = True) -> dict[str, Any]:
+    from src.bangla_embeddings.student import export_student_hf_tokenizer
+
+    return export_student_hf_tokenizer(path, add_mask_token=mask)
+
+
+def _sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def test_presets_have_pinned_dimensions_and_token_ids() -> None:
+    presets = _student()
+    expected = {"tiny": (4, 384, 6), "small": (6, 512, 8), "compact": (6, 768, 12)}
+    assert set(presets) == set(expected)
+    for name, (layers, width, heads) in expected.items():
+        config = presets[name]
+        assert (config.num_hidden_layers, config.hidden_size, config.num_attention_heads) == (
+            layers,
+            width,
+            heads,
+        )
+        assert (config.base_vocab_size, config.mask_token_id, config.vocab_size) == (
+            27_760,
+            27_760,
+            27_776,
+        )
+        assert (config.pad_token_id, config.bos_token_id, config.eos_token_id) == (0, 2, 3)
+        assert config.max_position_embeddings == 514
+
+
+def test_tokenizer_export_pins_base_vocab_and_mask(tmp_path: Path) -> None:
+    import banglatok
+
+    manifest = _export(tmp_path)
+    tokenizer_path = tmp_path / "tokenizer.json"
+    config_path = tmp_path / "tokenizer_config.json"
+    tokenizer = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    with banglatok.Tokenizer.from_pretrained(MODEL_NAME) as native:
+        base_vocab = native.get_vocab()
+    exported_vocab = dict(tokenizer["model"]["vocab"])
+    assert {
+        token: token_id for token, token_id in exported_vocab.items() if token_id < 27_760
+    } == base_vocab
+    assert len(base_vocab) == 27_760
+    assert exported_vocab.get("<mask>") == 27_760
+    added = [item for item in tokenizer.get("added_tokens", []) if item.get("content") == "<mask>"]
+    assert added == [
+        {
+            "id": 27_760,
+            "content": "<mask>",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+    ]
+    assert sum(token_id == 27_760 for token_id in exported_vocab.values()) == 1
+    assert config["mask_token"] == "<mask>"
+    assert all(token_id < 27_761 for token_id in exported_vocab.values())
+    assert manifest["model"] == MODEL_NAME
+    assert manifest["base_vocab_size"] == 27_760 and manifest["vocab_size"] == 27_776
+    assert manifest["mask_token_id"] == 27_760
+    assert manifest["source_sha256"] == EXPECTED_SHA256
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        assert manifest["export_sha256"][name] == _sha(tmp_path / name)
+    unmasked_manifest = _export(tmp_path, mask=False)
+    assert unmasked_manifest["mask_token_id"] is None
+    with banglatok.Tokenizer.from_pretrained(MODEL_NAME) as native:
+        clean = tmp_path / "clean"
+        clean.mkdir()
+        native.save_huggingface(str(clean))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        assert (tmp_path / name).read_bytes() == (clean / name).read_bytes()
+
+
+def test_huggingface_tokenizer_execution_parity(tmp_path: Path) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    import banglatok
+
+    _export(tmp_path)
+    hf = tokenizers.Tokenizer.from_file(str(tmp_path / "tokenizer.json"))
+    assert hf.token_to_id("<mask>") == 27_760
+    hf.encode_special_tokens = True
+    examples = [
+        "  আমি বাংলায়\tগান গাই।  ",
+        "  Ami banglay\n gaan gai.  ",
+        "meetingটা\t১০টায়, don't be late 🙂",
+        "  <s>literal</s> <mask>🙂  ",
+    ]
+    with banglatok.Tokenizer.from_pretrained(MODEL_NAME) as native:
+        for text in examples:
+            assert hf.encode(text, add_special_tokens=False).ids == native.encode(text)
+            assert hf.encode(text).ids == native(text)["input_ids"]
+    hf.encode_special_tokens = False
+    hf.post_processor = None
+    assert hf.encode("<mask>").ids == [27_760]
+
+
+def test_info_nce_loss_logits_validation_and_gradients() -> None:
+    torch = pytest.importorskip("torch")
+    from src.bangla_embeddings.losses import info_nce_loss
+
+    q = torch.tensor([[1.0, 0.0], [0.0, 1.0]], requires_grad=True)
+    p = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    expected = torch.nn.functional.cross_entropy(q @ p.T / 0.5, torch.arange(2))
+    loss = info_nce_loss(q, p, temperature=0.5)
+    assert torch.allclose(loss, expected)
+    assert torch.allclose(loss, info_nce_loss(q, p, torch.empty((0, 2)), temperature=0.5))
+    hard = info_nce_loss(q, p, p[:1], temperature=0.5)
+    assert hard > loss
+    per_query = torch.tensor([[[0.0, 1.0]], [[1.0, 0.0]]])
+    expected_per_query = torch.cat(
+        (q @ p.T, (q[:, None, :] @ per_query.transpose(1, 2)).squeeze(1)), dim=1
+    )
+    expected_per_query = torch.nn.functional.cross_entropy(
+        expected_per_query / 0.5, torch.arange(2)
+    )
+    assert torch.allclose(info_nce_loss(q, p, per_query, temperature=0.5), expected_per_query)
+    loss.backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0
+    assert math.isfinite(float(loss.detach()))
+    for temperature in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            info_nce_loss(q.detach(), p, temperature=temperature)
+
+
+def test_distillation_and_retention_losses_detach_targets() -> None:
+    torch = pytest.importorskip("torch")
+    from src.bangla_embeddings.losses import distillation_loss, english_retention_loss
+
+    unit = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    assert distillation_loss(unit, unit).item() == pytest.approx(0)
+    assert english_retention_loss(unit, unit).item() == pytest.approx(0)
+    orthogonal = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    assert english_retention_loss(unit, orthogonal).item() == pytest.approx(1)
+    assert distillation_loss(
+        unit, orthogonal, mse_weight=1, cos_weight=0.5
+    ).item() == pytest.approx(1.5)
+    prediction = torch.tensor([[0.8, 0.6]], requires_grad=True)
+    target = torch.tensor([[1.0, 0.0]], requires_grad=True)
+    (distillation_loss(prediction, target) + english_retention_loss(prediction, target)).backward()
+    assert prediction.grad is not None and prediction.grad.abs().sum() > 0
+    assert target.grad is None
+    for weights in ((-1, 1), (1, float("inf")), (float("nan"), 0)):
+        with pytest.raises(ValueError):
+            distillation_loss(unit, unit, mse_weight=weights[0], cos_weight=weights[1])
+
+
+def test_relational_distillation_matches_cosine_geometry_across_widths() -> None:
+    torch = pytest.importorskip("torch")
+    from src.bangla_embeddings.losses import relational_distillation_loss
+
+    teacher = torch.tensor([[3.0, 0, 0], [0, 5.0, 0]], requires_grad=True)
+    rotated = torch.tensor([[0.0, 7.0], [-4.0, 0.0]])
+    assert relational_distillation_loss(rotated, teacher).item() == pytest.approx(0)
+    student = torch.tensor([[2.0, 0.0], [1.0, math.sqrt(3)]], requires_grad=True)
+    loss = relational_distillation_loss(student, teacher, temperature=0.5)
+    teacher_self = 1 / (1 + math.exp(-2))
+    student_self = 1 / (1 + math.exp(-1))
+    kl = teacher_self * math.log(teacher_self / student_self) + (1 - teacher_self) * math.log(
+        (1 - teacher_self) / (1 - student_self)
+    )
+    assert loss.item() == pytest.approx(0.125 + kl)
+    loss.backward()
+    assert student.grad is not None and student.grad.abs().sum() > 0
+    assert teacher.grad is None
+    with pytest.raises(ValueError):
+        relational_distillation_loss(student[:1], teacher)
+    with pytest.raises(ValueError):
+        relational_distillation_loss(student, teacher, temperature=0)
+
+
+def test_margin_mse_matches_gaps_not_absolute_scores() -> None:
+    torch = pytest.importorskip("torch")
+    from src.bangla_embeddings.losses import margin_mse_loss
+
+    pos = torch.tensor([0.5, 0.0], requires_grad=True)
+    neg = torch.tensor([0.0, 0.5], requires_grad=True)
+    teacher_pos = torch.tensor([1.0, 0.5], requires_grad=True)
+    teacher_neg = torch.tensor([0.0, 0.0], requires_grad=True)
+    assert margin_mse_loss(pos + 0.25, neg + 0.25, pos, neg).item() == pytest.approx(0)
+    loss = margin_mse_loss(pos, neg, teacher_pos, teacher_neg)
+    assert loss.item() == pytest.approx((0.5**2 + 1.0**2) / 2)
+    loss.backward()
+    assert torch.equal(pos.grad, torch.tensor([-0.5, -1.0]))
+    assert torch.equal(neg.grad, -pos.grad)
+    assert teacher_pos.grad is None and teacher_neg.grad is None
+    with pytest.raises(ValueError):
+        margin_mse_loss(pos, neg[:1], teacher_pos, teacher_neg)
+
+
+@pytest.mark.parametrize(
+    ("mode", "parallel_prefix", "mono_prefix"),
+    [
+        ("e5_mixed", "passage: ", "query: "),
+        ("passage", "passage: ", "passage: "),
+        ("none", "", ""),
+    ],
+)
+def test_parallel_distillation_trains_both_sides_against_target(
+    monkeypatch: pytest.MonkeyPatch, mode: str, parallel_prefix: str, mono_prefix: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts import distill_student
+
+    teacher_target = torch.tensor([1.0, 0.0], requires_grad=True)
+    teacher_mono = torch.tensor([0.0, 1.0], requires_grad=True)
+    student_source = torch.tensor([0.6, 0.8], requires_grad=True)
+    student_target = torch.tensor([0.8, 0.6], requires_grad=True)
+    embeddings = {
+        "teacher": {
+            parallel_prefix + "বাংলা": teacher_target,
+            mono_prefix + "একক": teacher_mono,
+        },
+        "student": {
+            parallel_prefix + "bangla": student_source,
+            parallel_prefix + "বাংলা": student_target,
+            mono_prefix + "একক": torch.tensor([0.0, 1.0]),
+        },
+    }
+
+    def encode_texts(model, tokenizer, texts, **kwargs):
+        return torch.stack([embeddings[model][text] for text in texts])
+
+    monkeypatch.setattr(distill_student, "encode_texts", encode_texts)
+    rows = [{"source_text": "bangla", "target_text": "বাংলা"}, {"text": "একক"}]
+    kwargs = {
+        "device": torch.device("cpu"),
+        "max_length": 16,
+        "projection": None,
+        "prefix_mode": mode,
+        "mse_weight": 1.0,
+        "cos_weight": 0.5,
+    }
+    objective = distill_student.distillation_batch_loss
+    direct = objective("student", None, "teacher", None, rows, [1, 2], sim_weight=0, **kwargs)
+    assert direct.item() == pytest.approx(0.3)
+    direct.backward()
+    assert student_source.grad is not None and student_source.grad.abs().sum() > 0
+    assert student_target.grad is not None and student_target.grad.abs().sum() > 0
+    assert teacher_target.grad is None and teacher_mono.grad is None
+    with_relation = objective(
+        "student", None, "teacher", None, rows, [1, 2], sim_weight=1, **kwargs
+    )
+    assert with_relation.item() > direct.item()
+
+
+def test_masked_pooling_handles_padding_nonfinite_and_empty_rows() -> None:
+    torch = pytest.importorskip("torch")
+    from src.bangla_embeddings.student import mean_pool_and_normalize
+
+    states = torch.tensor(
+        [
+            [[3.0, 0.0], [0.0, 4.0], [float("nan"), float("inf")]],
+            [[float("nan"), 2.0], [float("inf"), 3.0], [float("nan"), 0.0]],
+        ]
+    )
+    mask = torch.tensor([[1, 1, 0], [0, 0, 0]])
+    pooled = mean_pool_and_normalize(states, mask)
+    expected = torch.tensor([[3.0, 4.0], [0.0, 0.0]]) / torch.tensor([[5.0], [1.0]])
+    assert pooled.dtype == torch.float32
+    assert torch.isfinite(pooled).all()
+    assert torch.allclose(pooled, expected)
+
+
+def test_tiny_student_cpu_optimizer_step(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from src.bangla_embeddings.student import (
+        build_student_encoder,
+        export_student_hf_tokenizer,
+        mean_pool_and_normalize,
+    )
+
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        export_student_hf_tokenizer(tmp_path / "tok")
+        tokenizer = transformers.AutoTokenizer.from_pretrained(tmp_path / "tok")
+        batch = tokenizer(["বাংলা", "Ami বাংলা🙂"], padding=True, return_tensors="pt")
+        model = build_student_encoder("tiny")
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        ids = batch["input_ids"]
+        row = ids[0, 1].item()
+        before = model.embeddings.word_embeddings.weight[row].detach().clone()
+        pooled = mean_pool_and_normalize(
+            model(input_ids=ids, attention_mask=batch["attention_mask"]).last_hidden_state,
+            batch["attention_mask"],
+        )
+        assert pooled.shape == (2, 384)
+        assert torch.isfinite(pooled).all()
+        assert torch.allclose(pooled.norm(dim=-1), torch.ones(2), atol=1e-5)
+        pooled.sum().backward()
+        optimizer.step()
+        after = model.embeddings.word_embeddings.weight[row].detach()
+        assert not torch.equal(before, after)
+    finally:
+        torch.set_num_threads(old_threads)
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+
+
+def _assert_finite_manifest(path: Path, stage: str) -> dict[str, Any]:
+    manifest = json.loads((path / "training_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["stage"] == stage
+    assert manifest["optimizer_steps"] == 1
+    assert math.isfinite(manifest["final_loss"])
+    return manifest
+
+
+def test_balanced_sources_keep_epoch_size_under_skew() -> None:
+    from scripts.train_teacher import balanced_source_order
+
+    sources = [0] * 9 + [1]
+    order = balanced_source_order(sources, random.Random(42), len(sources))
+    assert order == balanced_source_order(sources, random.Random(42), len(sources))
+    minority = [i for i in order if sources[i] == 1]
+    majority = [i for i in order if sources[i] == 0]
+    assert minority == [9] * 5
+    assert len(majority) == len(set(majority)) == 5
+
+
+def test_max_steps_reports_loss_over_processed_rows(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts.train_teacher import open_jsonl, prepare_training, run_training
+
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [{"id": i, "text": str(i + 1), "source": "test"} for i in range(5)])
+    args = SimpleNamespace(
+        epochs=3,
+        batch_size=2,
+        grad_accum_steps=1,
+        lr=0.001,
+        weight_decay=0.0,
+        warmup_steps=0,
+        seed=42,
+        max_steps=1,
+        log_every=1,
+    )
+    model = torch.nn.Linear(1, 1)
+    seen = []
+
+    def loss_fn(rows, indexes):
+        values = [int(row["text"]) for row in rows]
+        seen.extend(values)
+        return model.weight.sum() * 0 + sum(values) / len(values)
+
+    with open_jsonl(path, schema="text") as data:
+        steps, loss = run_training(model, data, args, prepare_training("cpu", "fp32", 42), loss_fn)
+    assert steps == 1 and len(seen) == 2
+    assert loss == pytest.approx(sum(seen) / len(seen))
+
+
+def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from scripts import distill_student
+    from scripts.train_student_contrastive import main as student_main  # type: ignore[import-not-found]
+    from scripts.train_teacher import main as teacher_main
+    from src.bangla_embeddings.student import export_student_hf_tokenizer
+
+    use_cuda = os.environ.get("BANGLA_TRAIN_TEST_CUDA") == "1"
+    device, precision = ("cuda", "bf16") if use_cuda else ("cpu", "fp32")
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        tokenizer_dir = tmp_path / "teacher-tokenizer"
+        export_student_hf_tokenizer(tokenizer_dir)
+        tokenizer = transformers.AutoTokenizer.from_pretrained(tokenizer_dir)
+        teacher = transformers.RobertaModel(
+            transformers.RobertaConfig(
+                vocab_size=27_776,
+                hidden_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                intermediate_size=128,
+                max_position_embeddings=514,
+                type_vocab_size=1,
+                pad_token_id=0,
+                bos_token_id=2,
+                eos_token_id=3,
+            ),
+            add_pooling_layer=False,
+        )
+        teacher_dir = tmp_path / "teacher"
+        teacher.save_pretrained(teacher_dir)
+        tokenizer.save_pretrained(teacher_dir)
+        contrast = tmp_path / "contrast.jsonl"
+        _write_jsonl(
+            contrast,
+            [
+                {
+                    "id": "c1",
+                    "source": "primary",
+                    "lang": "bn",
+                    "query": "বাংলা ১",
+                    "positive": "উত্তর ১",
+                    "negatives": [],
+                },
+                {
+                    "id": "c2",
+                    "source": "secondary",
+                    "lang": "bn",
+                    "query": "বাংলা ২",
+                    "positive": "উত্তর ২",
+                    "negatives": ["ভুল ১"],
+                },
+                {
+                    "id": "c3",
+                    "source": "primary",
+                    "lang": "bn",
+                    "query": "বাংলা ৩",
+                    "positive": "উত্তর ৩",
+                    "negatives": ["ভুল ২", "ভুল ৩"],
+                },
+            ],
+        )
+        text = tmp_path / "text.jsonl"
+        _write_jsonl(
+            text, [{"id": f"t{i}", "source": "synthetic", "text": f"শিক্ষা পাঠ {i}"} for i in range(3)]
+        )
+        parallel = tmp_path / "parallel.jsonl"
+        parallel_texts = [
+            ("ami banglay likhi", "আমি বাংলায় লিখি"),
+            ("amar boi kothay", "আমার বই কোথায়"),
+            ("aj brishti hobe", "আজ বৃষ্টি হবে"),
+        ]
+        _write_jsonl(
+            parallel,
+            [
+                {"id": f"p{i}", "source": "parallel", "source_text": source, "target_text": target}
+                for i, (source, target) in enumerate(parallel_texts)
+            ],
+        )
+        anchor = tmp_path / "anchor.jsonl"
+        _write_jsonl(
+            anchor, [{"id": "a1", "source": "synthetic", "text": "English anchor sentence"}]
+        )
+        common = [
+            "--device",
+            device,
+            "--precision",
+            precision,
+            "--epochs",
+            "3",
+            "--max-steps",
+            "1",
+            "--log-every",
+            "1",
+            "--batch-size",
+            "2",
+            "--grad-accum-steps",
+            "4",
+            "--max-length",
+            "16",
+        ]
+        teacher_out = tmp_path / "teacher-out"
+        teacher_main(
+            [
+                "--output-dir",
+                str(teacher_out),
+                "--train-data",
+                str(contrast),
+                "--english-anchor",
+                str(anchor),
+                "--model",
+                str(teacher_dir),
+                "--balance-sources",
+                *common,
+            ]
+        )
+        teacher_manifest = _assert_finite_manifest(teacher_out, "teacher")
+        inputs = teacher_manifest["inputs"]
+        assert inputs["train_data"]["records"] == 3
+        assert inputs["english_anchor"]["records"] == 1
+        assert inputs["train_data"]["sha256"] == _sha(contrast)
+        assert inputs["english_anchor"]["sha256"] == _sha(anchor)
+        no_projection = tmp_path / "no-projection"
+        with pytest.raises(SystemExit) as error:
+            distill_student.main(
+                [
+                    "--output-dir",
+                    str(no_projection),
+                    "--distill-data",
+                    str(text),
+                    "--teacher",
+                    str(teacher_out),
+                    "--preset",
+                    "tiny",
+                    *common,
+                ]
+            )
+        assert error.value.code == 2
+        assert not no_projection.exists() or not any(no_projection.iterdir())
+        student_out = tmp_path / "distilled"
+        distill_student.main(
+            [
+                "--output-dir",
+                str(student_out),
+                "--distill-data",
+                str(text),
+                "--parallel-data",
+                str(parallel),
+                "--teacher",
+                str(teacher_out),
+                "--preset",
+                "tiny",
+                "--teacher-dim-proj",
+                *common,
+            ]
+        )
+        distill_manifest = _assert_finite_manifest(student_out, "distill")
+        assert distill_manifest["inputs"]["parallel_data"]["sha256"] == _sha(parallel)
+        projection = distill_manifest["teacher_dim_projection"]
+        assert (projection["student_dim"], projection["teacher_dim"]) == (384, 32)
+        assert projection["type"] == "frozen_orthogonal"
+        assert projection["file"] == "teacher_projection.pt"
+        assert projection["sha256"] == _sha(student_out / projection["file"])
+        weight_before = (
+            transformers.RobertaModel.from_pretrained(student_out, add_pooling_layer=False)
+            .embeddings.word_embeddings.weight.detach()
+            .clone()
+        )
+        final_out = tmp_path / "student-final"
+        student_main(
+            [
+                "--output-dir",
+                str(final_out),
+                "--train-data",
+                str(contrast),
+                "--student",
+                str(student_out),
+                "--balance-sources",
+                "--english-anchor",
+                str(anchor),
+                "--teacher",
+                str(teacher_out),
+                "--margin-mse-weight",
+                "0.25",
+                *common,
+            ]
+        )
+        final_manifest = _assert_finite_manifest(final_out, "student_contrastive")
+        assert final_manifest["inputs"]["english_anchor"]["sha256"] == _sha(anchor)
+        assert "teacher" in final_manifest["models"]
+        assert capsys.readouterr().out.count("step 1/1") == 3
+        assert not torch.equal(
+            weight_before,
+            transformers.RobertaModel.from_pretrained(
+                final_out, add_pooling_layer=False
+            ).embeddings.word_embeddings.weight.detach(),
+        )
+        for filename in ("tokenizer.json", "tokenizer_config.json", "tokenizer_manifest.json"):
+            assert (final_out / filename).read_bytes() == (student_out / filename).read_bytes()
+            if filename in ("tokenizer.json", "tokenizer_config.json"):
+                assert final_manifest["student_tokenizer"]["export_sha256"][filename] == _sha(
+                    final_out / filename
+                )
+        tampered = tmp_path / "tampered"
+        shutil.copytree(student_out, tampered)
+        with (tampered / "tokenizer.json").open("ab") as stream:
+            stream.write(b" ")
+        with pytest.raises(SystemExit) as error:
+            student_main(
+                [
+                    "--output-dir",
+                    str(tmp_path / "tamper-out"),
+                    "--train-data",
+                    str(contrast),
+                    "--student",
+                    str(tampered),
+                    *common,
+                ]
+            )
+        assert error.value.code == 2
+    finally:
+        torch.set_num_threads(old_threads)
