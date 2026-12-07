@@ -1,0 +1,36 @@
+[project]
+name = "bangla-embeddings"
+version = "0.1.0"
+description = "Retrieval models and dataset pipelines for Bangla, Banglish, English, and code-mixed text."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "banglatok>=0.6.1,<0.7",
+    "huggingface-hub>=0.25",
+    "numpy>=1.26",
+    "pyarrow>=17",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+eval = [
+    "scipy>=1.13",
+    "sentence-transformers>=3.0",
+    "torch>=2.4",
+    "transformers>=4.45",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
