@@ -1,0 +1,493 @@
+"""Focused tests for Banglish views, split leakage checks, and offline Colab plans."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.build_training_splits import _hash_order, build_training_splits
+from scripts.common import sha256_file, write_jsonl, write_manifest
+from scripts.generate_banglish_views import STYLES, generate_training_views, romanize
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _stage(path: Path, name: str, rows: list[dict], *, extra: dict | None = None) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    meta = write_jsonl(path / name, rows)
+    write_manifest(
+        path / "manifest.json",
+        {
+            "source": path.name,
+            "license": "CC0-1.0",
+            "split": "train",
+            "files": {name: meta},
+            **(extra or {}),
+        },
+    )
+
+
+def _manifest(path: Path, **values: object) -> None:
+    write_manifest(path / "manifest.json", {"source": path.name, "license": "CC0-1.0", **values})
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _make_sources(root: Path) -> tuple[Path, str]:
+    src = root / "sources"
+    src.mkdir()
+    exact = "HOCKEY! JERSEY"
+    shingle = "amber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch"
+    eval_qs = [{"id": "held-q", "text": "hockey jersey"}, {"id": "held-long", "text": shingle}]
+    eval_docs = [{"id": "hold-page#0", "text": "evaluation passage text"}]
+    dev = src / "miracl-bn-dev"
+    _stage(dev, "queries.jsonl", eval_qs)
+    write_jsonl(
+        dev / "qrels.jsonl",
+        [
+            {"query_id": "held-q", "document_id": "hold-page#0", "grade": 1},
+            {"query_id": "held-long", "document_id": "hold-page#0", "grade": 1},
+        ],
+    )
+    write_jsonl(dev / "documents.jsonl", eval_docs)
+    _manifest(
+        dev,
+        corpus_source=".",
+        files={
+            "queries.jsonl": {"sha256": sha256_file(dev / "queries.jsonl"), "records": 2},
+            "qrels.jsonl": {"sha256": sha256_file(dev / "qrels.jsonl"), "records": 2},
+            "documents.jsonl": {"sha256": sha256_file(dev / "documents.jsonl"), "records": 1},
+        },
+    )
+
+    corpus = src / "miracl-bn-corpus"
+    train_docs = [
+        {"id": "clean-page#0", "text": "একটি পরিষ্কার ইতিবাচক বাংলা নথি"},
+        {"id": "clean-page#1", "text": "একটি পরিষ্কার নেতিবাচক বাংলা নথি"},
+        {"id": "leak-page#0", "text": exact},
+        {"id": "leak-page#1", "text": "পরিষ্কার মনে হলেও একই নিবন্ধের অন্য অংশ"},
+        {
+            "id": "near-page#0",
+            "text": "zamber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch",
+        },
+    ]
+    _stage(corpus, "documents.jsonl", train_docs)
+    train = src / "miracl-bn-train"
+    _stage(
+        train,
+        "queries.jsonl",
+        [
+            {"id": "clean-q", "text": "বাংলা প্রশ্ন কোথায়"},
+            {"id": "exact-q", "text": "hockey jersey"},
+            {
+                "id": "near-q",
+                "text": "zamber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch",
+            },
+            {"id": "held-q", "text": "পরিষ্কার অন্য প্রশ্ন"},
+            {"id": "orphan-q", "text": "পরিষ্কার প্রশ্ন যার নথি নেই"},
+        ],
+        extra={"corpus_source": "../miracl-bn-corpus"},
+    )
+    write_jsonl(
+        train / "qrels.jsonl",
+        [
+            {"query_id": "clean-q", "document_id": "clean-page#0", "grade": 1},
+            {"query_id": "clean-q", "document_id": "clean-page#1", "grade": 0},
+            {"query_id": "exact-q", "document_id": "clean-page#0", "grade": 1},
+            {"query_id": "near-q", "document_id": "clean-page#0", "grade": 1},
+            {"query_id": "held-q", "document_id": "clean-page#0", "grade": 1},
+            {"query_id": "orphan-q", "document_id": "leak-page#1", "grade": 1},
+            {"query_id": "orphan-q", "document_id": "leak-page#0", "grade": 0},
+        ],
+    )
+    _manifest(
+        train, corpus_source="../miracl-bn-corpus", files={"queries.jsonl": {}, "qrels.jsonl": {}}
+    )
+
+    wands = src / "wands-en"
+    queries = [{"id": f"wq-{i}", "text": f"search item number {i}"} for i in range(10)]
+    products = [{"id": f"wp-{i}", "text": f"product listing number {i}"} for i in range(10)]
+    _stage(wands, "queries.jsonl", queries)
+    write_jsonl(wands / "documents.jsonl", products)
+    write_jsonl(
+        wands / "qrels.jsonl",
+        [{"query_id": f"wq-{i}", "document_id": f"wp-{i}", "grade": 2} for i in range(10)],
+    )
+    _manifest(
+        wands, files={name: {} for name in ("queries.jsonl", "documents.jsonl", "qrels.jsonl")}
+    )
+
+    _stage(
+        src / "openslr53-bn",
+        "transcripts.jsonl",
+        [
+            {"id": "exact", "text": exact},
+            {
+                "id": "near",
+                "text": "zamber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch",
+            },
+            {
+                "id": "control",
+                "text": "zamber yirch cedar dogwood elm fir gum hazel ivy juniper kapok larch",
+            },
+            {"id": "clean", "text": "এটি একটি পরিষ্কার বাক্য"},
+        ],
+    )
+    ecom = src / "ecomreviews-bd"
+    groups = [f"reserve-{i}" for i in range(5)]
+    reserve = _hash_order(groups)[0]
+    leaky_group = "leaky"
+    while _hash_order([*groups, leaky_group])[0] != reserve:
+        leaky_group += "x"
+    ecom_rows = [
+        {"id": "leak", "text": exact, "product_group": leaky_group},
+        {"id": "sibling", "text": "সেই পণ্যের পরিষ্কার রিভিউ", "product_group": leaky_group},
+    ]
+    ecom_rows += [
+        {"id": f"r-{i}", "text": f"clean commerce review {i}", "product_group": groups[i]}
+        for i in range(5)
+    ]
+    ecom_rows += [
+        {"id": "reserve-sibling", "text": "another clean review", "product_group": reserve}
+    ]
+    _stage(ecom, "reviews.jsonl", ecom_rows)
+    _stage(
+        src / "banglatok-reuse" / "wikipedia-bn",
+        "documents.jsonl",
+        [
+            {"id": "wiki", "text": "অন্যান্য পরিচ্ছন্ন বাংলা লেখা", "group": "wiki-bn:hold-page"},
+            {"id": "wiki-clean", "text": "স্বাধীন পরিষ্কার বাংলা নিবন্ধ", "group": "wiki-bn:other-page"},
+        ],
+    )
+    _stage(
+        src / "banglatok-reuse" / "tatoeba-bn-en",
+        "pairs.jsonl",
+        [
+            {"id": "leaky-pair", "bn": "পরিষ্কার বাংলা বাক্য", "en": "hockey jersey"},
+            {"id": "clean-pair", "bn": "আমি বাড়ি যাই", "en": "I am going home"},
+        ],
+    )
+    _stage(
+        src / "dakshina-bn-dev",
+        "pairs.jsonl",
+        [{"id": "dak-clean", "bn": "তুমি কোথায় যাও", "banglish": "tumi kothay jao"}],
+    )
+    _stage(
+        src / "bnsentmix-bn",
+        "documents.jsonl",
+        [{"id": "optional", "text": "optional mixed clean example"}],
+    )
+    return src, exact
+
+
+def test_phonetic_views_denied_ids_and_tier1b_output(tmp_path: Path) -> None:
+    text = "ভালো শিশু চাঁদ চীন ২০২৬।"
+    views = {style: romanize(text, style, seed=7) for style in STYLES}
+    assert len(set(views.values())) == 3
+    assert all(value.isascii() for value in views.values())
+    assert "bhalo" in views["standard"] and "valo" in views["colloquial_bd"]
+    assert "shishu" in views["standard"] and "sisu" in views["colloquial_bd"]
+    assert "chand" in views["standard"] and "cand" in views["colloquial_bd"]
+    assert "cheen" in views["standard"] and "cin" in views["colloquial_bd"]
+    assert views["standard"].endswith("2026.")
+    assert romanize("কমলা", "standard") == "komola"
+    assert romanize("কমলা", "short_vowel_drop") == "komla"
+    assert any(romanize("কমলা", "colloquial_bd", seed) == "komala" for seed in range(16))
+    assert romanize("কমলা", "colloquial_bd", 4) == romanize("কমলা", "colloquial_bd", 4)
+    with pytest.raises(ValueError, match="held"):
+        generate_training_views("বাংলা", query_id="held", eval_deny_ids={"held"})
+    assert generate_training_views("বাংলা", query_id="clean") == generate_training_views("বাংলা")
+
+    source = tmp_path / "queries.jsonl"
+    write_jsonl(source, [{"id": "q1", "text": "ভালো শিশু"}, {"id": "q2", "text": "কমলা"}])
+    target = tmp_path / "nested" / "synthetic.jsonl"
+    generated = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/generate_banglish_views.py"),
+            "--input",
+            str(source),
+            "--output",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert generated.returncode == 0 and generated.stderr == ""
+    manifest = json.loads(
+        target.with_name(f"{target.stem}.manifest.json").read_text(encoding="utf-8")
+    )
+    emitted = _jsonl(target)
+    assert [row["id"] for row in emitted] == ["q1", "q2"]
+    assert emitted[0]["text"] == romanize("ভালো শিশু")
+    assert manifest["track"] == "tier-1b-synthetic-control"
+    assert manifest["files"][target.name] == {"sha256": sha256_file(target), "records": 2}
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/generate_banglish_views.py"),
+            "--input",
+            str(empty),
+            "--output",
+            str(tmp_path / "empty-output.jsonl"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert rejected.returncode != 0
+    assert not (tmp_path / "empty-output.jsonl").exists()
+    assert not (tmp_path / "empty-output.manifest.json").exists()
+
+
+def test_leakage_clean_build_and_wands_partition(tmp_path: Path) -> None:
+    sources, exact = _make_sources(tmp_path)
+    output = tmp_path / "prepared"
+    manifest = build_training_splits(sources, output)
+    train_qs = {row["id"] for row in _jsonl(output / "wands_split/wands_train/queries.jsonl")}
+    eval_qs = {row["id"] for row in _jsonl(output / "wands_split/wands_eval/queries.jsonl")}
+    assert len(train_qs) == 8 and len(eval_qs) == 2 and train_qs.isdisjoint(eval_qs)
+    assert {
+        row["query_id"] for row in _jsonl(output / "wands_split/wands_train/qrels.jsonl")
+    } <= train_qs
+    assert {
+        row["query_id"] for row in _jsonl(output / "wands_split/wands_eval/qrels.jsonl")
+    } <= eval_qs
+    distill = _jsonl(output / "distill_corpus.jsonl")
+    texts = {row["text"] for row in distill}
+    assert exact not in texts
+    assert "zamber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch" not in texts
+    assert "amber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch" not in texts
+    assert "zamber yirch cedar dogwood elm fir gum hazel ivy juniper kapok larch" in texts
+    assert "সেই পণ্যের পরিষ্কার রিভিউ" not in texts
+    assert "অন্যান্য পরিচ্ছন্ন বাংলা লেখা" not in texts
+    assert "optional mixed clean example" in texts
+    assert not any(row["id"].startswith("tatoeba-bn-en:leaky-pair") for row in distill)
+    assert any(row["id"].startswith("tatoeba-bn-en:clean-pair") for row in distill)
+    assert manifest["distillation"]["ecomreviews-bd"]["dropped_group_reserve"] == 2
+    assert manifest["distillation"]["openslr53-bn"]["dropped_exact"] == 1
+    contrast = _jsonl(output / "contrastive_train.jsonl")
+    mrows = [row for row in contrast if row["source"] == "miracl-bn-train"]
+    assert any(row["lang"] == "banglish" for row in mrows)
+    assert not any(row["query"] in {"hockey jersey", "held-q"} for row in contrast)
+    assert all(exact not in [row["positive"], *row["negatives"]] for row in contrast)
+    assert not any(row["id"].startswith("tatoeba-bn-en:leaky-pair") for row in contrast)
+    meta = json.loads((output / "manifest.json").read_text())
+    for path, value in meta["files"].items():
+        assert value["sha256"] == sha256_file(output / path)
+    another = tmp_path / "prepared-copy"
+    build_training_splits(sources, another)
+    assert sha256_file(output / "distill_corpus.jsonl") == sha256_file(
+        another / "distill_corpus.jsonl"
+    )
+    assert sha256_file(output / "contrastive_train.jsonl") == sha256_file(
+        another / "contrastive_train.jsonl"
+    )
+
+
+def test_banglatlit_parallel_distill_and_wands_cap(tmp_path: Path) -> None:
+    sources, _ = _make_sources(tmp_path)
+    held_latn = "ami aj sokale bazare giye onek taza sobji kinechi ebong bari firechi"
+    _stage(
+        sources / "banglatlit-bn-test",
+        "pairs.jsonl",
+        [
+            {"id": "tl-held", "bn": "গোপন পরীক্ষার বাক্য", "banglish": "gopon porikkhar bakko"},
+            {
+                "id": "tl-held-long",
+                "bn": "দীর্ঘ পরীক্ষার বাক্য",
+                "banglish": held_latn,
+            },
+        ],
+        extra={"split": "test"},
+    )
+    _stage(
+        sources / "banglatlit-bn-train",
+        "pairs.jsonl",
+        [
+            {"id": "tl-bn-leak", "bn": "গোপন পরীক্ষার বাক্য!", "banglish": "onno kichu likhlam"},
+            {
+                "id": "tl-latn-leak",
+                "bn": "অন্য পরিষ্কার লেখা",
+                "banglish": f"{held_latn.capitalize()} na",
+            },
+            {"id": "tl-held", "bn": "নতুন পরিষ্কার বাক্য", "banglish": "notun porishkar bakko"},
+            {"id": "tl-clean", "bn": "আমি ভাত খাই", "banglish": "ami vat khai"},
+        ],
+    )
+    wands = sources / "wands-en"
+    query_ids = [f"wq-{i}" for i in range(10)]
+    capped_q = sorted(set(query_ids) - set(_hash_order(query_ids)[:2]))[0]
+    grades = {f"wp-{i}": 1 for i in range(10)} | {"wp-9": 3, "wp-4": 2}
+    rels = [
+        {"query_id": qid, "document_id": f"wp-{i}", "grade": 2}
+        for i, qid in enumerate(query_ids)
+        if qid != capped_q
+    ]
+    rels += [{"query_id": capped_q, "document_id": did, "grade": g} for did, g in grades.items()]
+    write_jsonl(wands / "qrels.jsonl", rels)
+
+    with pytest.raises(ValueError, match="positive"):
+        build_training_splits(sources, tmp_path / "bad", wands_max_pos_per_query=0)
+    output, again, capped = tmp_path / "out", tmp_path / "again", tmp_path / "capped"
+    manifest = build_training_splits(sources, output)
+    build_training_splits(sources, again)
+    capped_manifest = build_training_splits(sources, capped, wands_max_pos_per_query=2)
+
+    parallel = _jsonl(output / "parallel_distill.jsonl")
+    assert all(set(row) == {"id", "source_text", "target_text", "source"} for row in parallel)
+    by_id = {row["id"]: row for row in parallel}
+    assert by_id["banglatlit-bn-train:tl-clean"] == {
+        "id": "banglatlit-bn-train:tl-clean",
+        "source_text": "ami vat khai",
+        "target_text": "আমি ভাত খাই",
+        "source": "banglatlit-bn-train",
+    }
+    assert by_id["dakshina-bn-dev:dak-clean"]["source_text"] == "tumi kothay jao"
+    assert by_id["dakshina-bn-dev:dak-clean"]["target_text"] == "তুমি কোথায় যাও"
+    assert by_id["tatoeba-bn-en:clean-pair"]["source_text"] == "I am going home"
+    assert by_id["tatoeba-bn-en:clean-pair"]["target_text"] == "আমি বাড়ি যাই"
+    assert "tatoeba-bn-en:leaky-pair" not in by_id
+    assert not any(
+        "tl-bn-leak" in rid or "tl-latn-leak" in rid or "tl-held" in rid for rid in by_id
+    )
+    tl_stats = manifest["contrastive"]["banglatlit-bn-train"]
+    assert (tl_stats["dropped_exact"], tl_stats["dropped_shingle"], tl_stats["dropped_id"]) == (
+        1,
+        1,
+        1,
+    )
+
+    contrast = _jsonl(output / "contrastive_train.jsonl")
+    assert [row for row in contrast if row["source"] == "banglatlit-bn-train"] == [
+        {
+            "id": "banglatlit-bn-train:tl-clean:banglish",
+            "query": "ami vat khai",
+            "positive": "আমি ভাত খাই",
+            "negatives": [],
+            "lang": "banglish",
+            "source": "banglatlit-bn-train",
+        }
+    ]
+    for qid, query in (("clean-q", "বাংলা প্রশ্ন কোথায়"), ("orphan-q", "পরিষ্কার প্রশ্ন যার নথি নেই")):
+        views = [row for row in parallel if row["id"].startswith(f"miracl-bn-train:{qid}:")]
+        assert views and all(row["target_text"] == query for row in views)
+        assert all(row["source_text"].isascii() for row in views)
+        assert len({row["source_text"] for row in views}) == len(views)
+    clean_banglish = {
+        row["query"]
+        for row in contrast
+        if row["id"].startswith("miracl-bn-train:clean-q:") and row["lang"] == "banglish"
+    }
+    assert clean_banglish == {
+        row["source_text"] for row in parallel if row["id"].startswith("miracl-bn-train:clean-q:")
+    }
+    assert not any(row["id"].startswith("miracl-bn-train:orphan-q:") for row in contrast)
+
+    sources_seen = {row["source"] for row in parallel}
+    assert sources_seen == {
+        "banglatlit-bn-train",
+        "dakshina-bn-dev",
+        "tatoeba-bn-en",
+        "miracl-bn-train",
+    }
+    assert manifest["parallel_distill"] == {
+        name: sum(row["source"] == name for row in parallel) for name in sorted(sources_seen)
+    }
+    assert manifest["files"]["parallel_distill.jsonl"] == {
+        "sha256": sha256_file(output / "parallel_distill.jsonl"),
+        "records": len(parallel),
+    }
+    assert manifest["eval_index"]["supplemental_eval_sources"] == ["banglatlit-bn-test"]
+    for name in ("parallel_distill.jsonl", "contrastive_train.jsonl"):
+        assert sha256_file(output / name) == sha256_file(again / name)
+
+    def wands_ids(path: Path) -> list[str]:
+        return [
+            row["id"].rsplit(":", 1)[1]
+            for row in _jsonl(path / "contrastive_train.jsonl")
+            if row["id"].startswith(f"wands_train:{capped_q}:")
+        ]
+
+    assert wands_ids(output) == ["wp-9", "wp-4", "wp-0", "wp-1", "wp-2", "wp-3", "wp-5", "wp-6"]
+    assert wands_ids(capped) == ["wp-9", "wp-4"]
+    assert manifest["contrastive"]["wands_train"]["capped_positives"] == 2
+    assert capped_manifest["contrastive"]["wands_train"]["capped_positives"] == 8
+    for split in ("wands_train", "wands_eval"):
+        for name in ("queries.jsonl", "qrels.jsonl"):
+            path = f"wands_split/{split}/{name}"
+            assert sha256_file(output / path) == sha256_file(capped / path)
+    train_rels = _jsonl(output / "wands_split/wands_train/qrels.jsonl")
+    assert sum(row["query_id"] == capped_q for row in train_rels) == 10
+
+
+def test_colab_dry_run_is_offline_and_ordered(tmp_path: Path) -> None:
+    script = ROOT / "scripts/colab_run.py"
+    missing_cli = tmp_path / "not-installed"
+    before = set(tmp_path.iterdir())
+    result = subprocess.run(
+        [sys.executable, str(script), "--colab-bin", str(missing_cli), "--dry-run"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0 and result.stderr == ""
+    assert set(tmp_path.iterdir()) == before
+    assert "scripts/eval_retrieval.py" in result.stdout and "--device cuda" in result.stdout
+    assert (
+        "new" in result.stdout
+        and "upload" in result.stdout
+        and "exec" in result.stdout
+        and "download" in result.stdout
+        and "stop" in result.stdout
+    )
+    assert "outputs/colab/step1/outputs/eval/banglish-baseline.json" in result.stdout
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "step3",
+            "--dry-run",
+            "--distill-args",
+            '["--real-arg"]',
+            "--student-args",
+            "[]",
+        ],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0
+    assert result.stdout.index("scripts/distill_student.py") < result.stdout.index(
+        "scripts/train_student_contrastive.py"
+    )
+    assert "data/prepared/distill_corpus.jsonl" in result.stdout
+    teacher = subprocess.run(
+        [sys.executable, str(script), "step2", "--dry-run", "--teacher-args", '["--actual"]'],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert teacher.returncode == 0 and "scripts/train_teacher.py" in teacher.stdout
+    assert "outputs/train_teacher.json" in teacher.stdout
+    bad = subprocess.run(
+        [sys.executable, str(script), "step2", "--dry-run", "--teacher-args", "not-json"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert bad.returncode != 0
+    traversal = subprocess.run(
+        [sys.executable, str(script), "--dry-run", "--query-file", "../bad.jsonl"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert traversal.returncode != 0
