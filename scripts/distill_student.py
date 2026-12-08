@@ -50,6 +50,16 @@ class ConcatData:
 
     def __init__(self, *parts):
         self.parts = parts
+        self.row_sources: list[int] = []
+        offset = 0
+        for part in parts:
+            part_sources = getattr(part, "row_sources", None)
+            if part_sources:
+                self.row_sources.extend(offset + code for code in part_sources)
+                offset += max(part_sources) + 1
+            else:
+                self.row_sources.extend([offset] * len(part))
+                offset += 1
 
     def __len__(self):
         return sum(len(part) for part in self.parts)
@@ -131,6 +141,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--teacher", required=True)
     parser.add_argument("--teacher-revision")
+    parser.add_argument(
+        "--init-from",
+        help="optional pretrained HF model ID or directory for vocab transplant + layer init",
+    )
+    parser.add_argument("--init-from-revision")
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="optional existing student checkpoint directory to resume distillation from",
+    )
     parser.add_argument("--preset", choices=("tiny", "small", "compact"), default="compact")
     parser.add_argument("--teacher-dim-proj", action="store_true")
     parser.add_argument("--mse-weight", type=float, default=1.0)
@@ -147,20 +168,28 @@ def main(argv: list[str] | None = None) -> None:
         default="e5_mixed",
         help="prefix shared by teacher and student: e5_mixed alternates query/passage by row",
     )
+    parser.add_argument(
+        "--balance-sources",
+        action="store_true",
+        help="sample sources uniformly (seeded) while keeping the epoch row count",
+    )
     args = parser.parse_args(argv)
     validate_args(parser, args)
+    if args.init_from and args.resume_from is not None:
+        parser.error("--init-from and --resume-from are mutually exclusive")
     if any(
         not math.isfinite(x) or x < 0 for x in (args.mse_weight, args.cos_weight, args.sim_weight)
     ):
         parser.error("loss weights must be finite and nonnegative")
     try:
         import torch
-        from transformers import AutoTokenizer
+        from transformers import AutoModel, AutoTokenizer
 
         from src.bangla_embeddings.student import (
             STUDENT_PRESETS,
             build_student_encoder,
             export_student_hf_tokenizer,
+            init_student_from_pretrained,
         )
     except ImportError as exc:
         raise SystemExit(
@@ -208,7 +237,31 @@ def main(argv: list[str] | None = None) -> None:
         }
     tokenizer_manifest = export_student_hf_tokenizer(args.output_dir, add_mask_token=True)
     student_tok = AutoTokenizer.from_pretrained(args.output_dir)
-    student = build_student_encoder(args.preset).to(device=device, dtype=torch.float32)
+    if args.resume_from is not None:
+        resume_dir = args.resume_from.expanduser().resolve()
+        student = AutoModel.from_pretrained(resume_dir, add_pooling_layer=False)
+        if getattr(student.config, "student_preset", None) != args.preset:
+            parser.error(
+                f"resume checkpoint preset {getattr(student.config, 'student_preset', None)!r} "
+                f"does not match --preset {args.preset!r}"
+            )
+        student = student.to(device=device, dtype=torch.float32)
+        init_manifest = None
+        resume_manifest = str(resume_dir)
+    else:
+        student = build_student_encoder(args.preset).to(device=device, dtype=torch.float32)
+        init_manifest = None
+        resume_manifest = None
+        if args.init_from:
+            init_model, init_tok, init_info = load_hf(
+                args.init_from, args.init_from_revision, device="cpu"
+            )
+            transplant_info = init_student_from_pretrained(
+                student, student_tok, init_model, init_tok
+            )
+            del init_model, init_tok
+            student = student.to(device=device, dtype=torch.float32)
+            init_manifest = init_info | transplant_info
     for p in teacher.parameters():
         p.requires_grad_(False)
     teacher.eval()
@@ -230,9 +283,16 @@ def main(argv: list[str] | None = None) -> None:
             sim_weight=args.sim_weight,
         )
 
-    steps, final = run_training(student, data, args, runtime, loss_fn)
+    steps, final = run_training(
+        student, data, args, runtime, loss_fn, balance_sources=args.balance_sources
+    )
     import transformers
 
+    student_manifest: dict[str, object] = {"preset": args.preset}
+    if init_manifest is not None:
+        student_manifest["init_from"] = init_manifest
+    if resume_manifest is not None:
+        student_manifest["resume_from"] = resume_manifest
     manifest = {
         "stage": "distill",
         "inputs": {
@@ -241,7 +301,7 @@ def main(argv: list[str] | None = None) -> None:
             "teacher": teacher_info,
             "data_manifest": data_manifest,
         },
-        "models": {"student": {"preset": args.preset}, "teacher": teacher_info},
+        "models": {"student": student_manifest, "teacher": teacher_info},
         "hyperparameters": hyperparameters(args),
         "runtime": {
             "device": str(device),

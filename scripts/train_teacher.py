@@ -42,8 +42,8 @@ def add_training_args(
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
-    parser.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     parser.add_argument("--data-manifest", type=Path)
     parser.add_argument(
         "--max-steps", type=int, help="cap total optimizer updates (scheduler length included)"
@@ -78,29 +78,47 @@ def prepare_training(device_arg: str, precision_arg: str, seed: int):
         ) from exc
     if device_arg == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is unavailable")
-    device = torch.device("cuda" if device_arg != "cpu" and torch.cuda.is_available() else "cpu")
+    if device_arg == "mps" and not torch.backends.mps.is_available():
+        raise ValueError("MPS was requested but is unavailable")
+    if device_arg == "cuda" or (device_arg == "auto" and torch.cuda.is_available()):
+        device = torch.device("cuda")
+    elif device_arg == "mps":
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     precision = "fp32"
     if precision_arg == "bf16":
-        if (
-            device.type != "cuda"
-            or torch.cuda.get_device_capability(device)[0] < 8
-            or not torch.cuda.is_bf16_supported()
-        ):
-            raise ValueError("bf16 requires a supported CUDA GPU")
+        if device.type == "cuda":
+            if (
+                torch.cuda.get_device_capability(device)[0] < 8
+                or not torch.cuda.is_bf16_supported()
+            ):
+                raise ValueError("bf16 requires a supported CUDA GPU")
+        elif device.type != "mps":
+            raise ValueError("bf16 requires a supported CUDA GPU or MPS device")
         precision = "bf16"
-    elif precision_arg == "auto" and device.type == "cuda":
-        if torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported():
+    elif precision_arg == "fp16":
+        if device.type != "cuda":
+            raise ValueError("fp16 requires a CUDA GPU")
+        precision = "fp16"
+    elif precision_arg == "auto":
+        if device.type == "cuda":
+            if torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported():
+                precision = "bf16"
+            else:
+                precision = "fp16"
+        elif device.type == "mps":
             precision = "bf16"
-        else:
-            print("bf16 autocast unavailable; using fp32 precision")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
     def autocast():
-        return (
-            torch.autocast("cuda", dtype=torch.bfloat16) if precision == "bf16" else nullcontext()
-        )
+        if precision == "bf16":
+            return torch.autocast(device.type, dtype=torch.bfloat16)
+        if precision == "fp16":
+            return torch.autocast(device.type, dtype=torch.float16)
+        return nullcontext()
 
     return device, precision, autocast
 
@@ -465,6 +483,9 @@ def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay, foreach=False
     )
     scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_updates)
+    scaler = (
+        torch.amp.GradScaler("cuda") if (device.type == "cuda" and precision == "fp16") else None
+    )
     rng = random.Random(args.seed)
     steps = 0
     final_loss = float("nan")
@@ -494,13 +515,23 @@ def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
                 rows = data.get(indexes)
                 with autocast():
                     loss = loss_fn(rows, indexes)
-                (loss * (len(rows) / window_rows)).backward()
+                scaled = loss * (len(rows) / window_rows)
+                if scaler is not None:
+                    scaler.scale(scaled).backward()
+                else:
+                    scaled.backward()
                 epoch_total += float(loss.detach()) * len(rows)
                 log_total += float(loss.detach()) * len(rows)
             epoch_rows += window_rows
             log_rows += window_rows
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             steps += 1

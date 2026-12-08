@@ -611,3 +611,267 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         assert error.value.code == 2
     finally:
         torch.set_num_threads(old_threads)
+
+
+def test_distill_balance_sources_and_contrastive_e5_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    import transformers
+
+    from scripts import distill_student, train_student_contrastive
+    from scripts.train_teacher import E5_PREFIXES, open_jsonl
+
+    assert torch and transformers
+    mono_path = tmp_path / "mono.jsonl"
+    mono_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "m1", "text": "alpha", "source": "s1"}),
+                json.dumps({"id": "m2", "text": "beta", "source": "s2"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    para_path = tmp_path / "para.jsonl"
+    para_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "p1", "source_text": "a", "target_text": "b", "source": "s1"}),
+                json.dumps({"id": "p2", "source_text": "c", "target_text": "d", "source": "s3"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mono = open_jsonl(mono_path, schema="text")
+    para = open_jsonl(para_path, schema="parallel")
+    concat = distill_student.ConcatData(mono, para)
+    assert concat.row_sources == [0, 1, 2, 3]
+    assert len(set(concat.row_sources)) == 4
+    mono.handle.close()
+    para.handle.close()
+
+    # Verify --prefix-mode e5 forwards E5_PREFIXES to loss and retention.
+    student_dir = tmp_path / "student"
+    student_dir.mkdir()
+    from src.bangla_embeddings.student import build_student_encoder, export_student_hf_tokenizer
+
+    export_student_hf_tokenizer(student_dir, add_mask_token=True)
+    build_student_encoder("tiny").save_pretrained(student_dir)
+    contrast_path = tmp_path / "contrast.jsonl"
+    contrast_path.write_text(
+        json.dumps(
+            {
+                "id": "c1",
+                "query": "hello",
+                "positive": "world",
+                "negatives": ["other"],
+                "source": "s1",
+                "lang": "en",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    anchor_path = tmp_path / "anchor.jsonl"
+    anchor_path.write_text(json.dumps({"id": "a1", "text": "anchor text"}) + "\n", encoding="utf-8")
+
+    seen: dict[str, Any] = {}
+
+    def fake_anchor(model, tokenizer, anchors, args, runtime, *, prefix):
+        seen["anchor_prefix"] = prefix
+        return lambda batch_rows: torch.tensor(0.0)
+
+    def fake_run(model, data, args, runtime, loss_fn, *, balance_sources=False):
+        loss_fn(data.get([0]), [0])
+        return 1, 0.0
+
+    def fake_loss(*args, **kwargs):
+        seen["loss_prefixes"] = kwargs.get("prefixes")
+        return torch.tensor(0.0, requires_grad=True)
+
+    monkeypatch.setattr(train_student_contrastive, "make_anchor_retention", fake_anchor)
+    monkeypatch.setattr(train_student_contrastive, "run_training", fake_run)
+    monkeypatch.setattr(train_student_contrastive, "contrastive_batch_loss", fake_loss)
+    out_dir = tmp_path / "out"
+    train_student_contrastive.main(
+        [
+            "--output-dir",
+            str(out_dir),
+            "--train-data",
+            str(contrast_path),
+            "--student",
+            str(student_dir),
+            "--english-anchor",
+            str(anchor_path),
+            "--prefix-mode",
+            "e5",
+            "--epochs",
+            "2",
+            "--max-steps",
+            "1",
+            "--warmup-steps",
+            "0",
+            "--batch-size",
+            "1",
+            "--grad-accum-steps",
+            "1",
+        ]
+    )
+    assert seen["anchor_prefix"] == E5_PREFIXES[1]
+    assert seen["loss_prefixes"] == E5_PREFIXES
+    manifest = json.loads((out_dir / "training_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["hyperparameters"]["prefix_mode"] == "e5"
+
+
+def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    import transformers
+    from tokenizers import Tokenizer as HFTokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from scripts import distill_student
+    from src.bangla_embeddings.student import build_student_encoder, init_student_from_pretrained
+
+    src_dir = tmp_path / "xlmr-src"
+    src_dir.mkdir()
+    src_vocab = {
+        "<s>": 0,
+        "<pad>": 1,
+        "</s>": 2,
+        "<unk>": 3,
+        "hello": 4,
+        "world": 5,
+        "bangla": 6,
+        "<mask>": 7,
+    }
+    tok = HFTokenizer(WordLevel(vocab=src_vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    fast_tok = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        bos_token="<s>",
+        eos_token="</s>",
+        unk_token="<unk>",
+        pad_token="<pad>",
+        mask_token="<mask>",
+    )
+    fast_tok.save_pretrained(src_dir)
+    src_cfg = transformers.XLMRobertaConfig(
+        vocab_size=len(src_vocab),
+        hidden_size=384,
+        num_hidden_layers=4,
+        num_attention_heads=6,
+        intermediate_size=1536,
+        max_position_embeddings=514,
+        type_vocab_size=1,
+        pad_token_id=1,
+        bos_token_id=0,
+        eos_token_id=2,
+        layer_norm_eps=1e-5,
+    )
+    src_model = transformers.XLMRobertaModel(src_cfg, add_pooling_layer=False)
+    src_model.save_pretrained(src_dir)
+
+    student = build_student_encoder("tiny")
+    from src.bangla_embeddings.student import export_student_hf_tokenizer
+
+    tok_dir = tmp_path / "student-tok"
+    export_student_hf_tokenizer(tok_dir, add_mask_token=True)
+    student_tok = transformers.AutoTokenizer.from_pretrained(tok_dir)
+    summary = init_student_from_pretrained(student, student_tok, src_model, fast_tok)
+    assert summary["layer_indices"] == [0, 1, 2, 3]
+    assert summary["layer_norm_eps"] == pytest.approx(1e-5)
+    assert student.config.layer_norm_eps == pytest.approx(1e-5)
+    assert torch.equal(
+        student.embeddings.position_embeddings.weight[0],
+        src_model.embeddings.position_embeddings.weight[1],
+    )
+    assert torch.equal(
+        student.embeddings.position_embeddings.weight[1:513],
+        src_model.embeddings.position_embeddings.weight[2:514],
+    )
+    assert torch.equal(
+        student.embeddings.word_embeddings.weight[0],
+        src_model.embeddings.word_embeddings.weight[1],
+    )
+    assert torch.equal(
+        student.embeddings.word_embeddings.weight[27_760],
+        src_model.embeddings.word_embeddings.weight[7],
+    )
+
+    mono_path = tmp_path / "mono.jsonl"
+    mono_path.write_text(
+        json.dumps({"id": "d1", "text": "hello world", "source": "s1"}) + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "distill-init-out"
+    distill_student.main(
+        [
+            "--output-dir",
+            str(out_dir),
+            "--distill-data",
+            str(mono_path),
+            "--teacher",
+            str(src_dir),
+            "--init-from",
+            str(src_dir),
+            "--preset",
+            "tiny",
+            "--epochs",
+            "2",
+            "--max-steps",
+            "1",
+            "--warmup-steps",
+            "0",
+            "--batch-size",
+            "1",
+            "--grad-accum-steps",
+            "1",
+            "--max-length",
+            "16",
+            "--log-every",
+            "1",
+        ]
+    )
+    manifest = json.loads((out_dir / "training_manifest.json").read_text(encoding="utf-8"))
+    assert math.isfinite(manifest["final_loss"])
+    init_info = manifest["models"]["student"]["init_from"]
+    assert init_info["strategy"] == "mean_subtoken_vocab_transplant"
+
+    resumed_dir = tmp_path / "distill-resume-out"
+    distill_student.main(
+        [
+            "--output-dir",
+            str(resumed_dir),
+            "--distill-data",
+            str(mono_path),
+            "--teacher",
+            str(src_dir),
+            "--resume-from",
+            str(out_dir),
+            "--preset",
+            "tiny",
+            "--epochs",
+            "2",
+            "--max-steps",
+            "1",
+            "--warmup-steps",
+            "0",
+            "--batch-size",
+            "1",
+            "--grad-accum-steps",
+            "1",
+            "--max-length",
+            "16",
+            "--log-every",
+            "1",
+        ]
+    )
+    resumed_manifest = json.loads(
+        (resumed_dir / "training_manifest.json").read_text(encoding="utf-8")
+    )
+    assert math.isfinite(resumed_manifest["final_loss"])
+    assert resumed_manifest["models"]["student"]["resume_from"] == str(out_dir.resolve())
