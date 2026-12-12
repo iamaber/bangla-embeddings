@@ -20,21 +20,28 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.common import DATA_DIR, DATA_SOURCES, write_manifest  # noqa: E402
+from scripts.generate_banglish_views import STYLES, romanize  # noqa: E402
 
-PUNCT_OR_SYMBOL_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
+PUNCT_OR_SYMBOL_RE = re.compile(r"[^\w\s\u0980-\u09ff]", flags=re.UNICODE)
 SHINGLE_WORDS = 8
 MIN_SHARED_SHINGLES = 3
 MIN_CONTAINMENT = 0.80
 DEFAULT_REPORT = DATA_DIR / "reports" / "leakage-audit.json"
+RETRIEVAL_EVAL_SOURCES = ("miracl-bn-dev", "mrtydi-bn-test", "belebele-bn", "indicqa-bn-eval")
+PAIR_EVAL_SOURCES = ("dakshina-bn-test", "banglatlit-bn-test")
 
 
 def canonicalize(text: str | None) -> str:
-    """Normalize NFC, casefold, strip punctuation/symbols, and collapse spaces."""
+    """Remove joiners, normalize NFC, casefold, and collapse punctuation and spaces."""
     if not text:
         return ""
-    norm = unicodedata.normalize("NFC", text).casefold()
+    norm = unicodedata.normalize("NFC", text.replace("\u200c", "").replace("\u200d", "")).casefold()
     cleaned = PUNCT_OR_SYMBOL_RE.sub(" ", norm)
     return " ".join(cleaned.split())
+
+
+def _fold_bengali_vowel_length(canonical_text: str) -> str:
+    return canonical_text.replace("ী", "ি").replace("ূ", "ু")
 
 
 def word_shingles(canonical_text: str, k: int = SHINGLE_WORDS) -> set[str]:
@@ -55,12 +62,14 @@ class EvalItem:
 
 
 class EvalDenyIndex:
-    """In-memory exact + 8-word shingle index over held-out evaluation sets."""
+    """Index held-out text and MIRACL dev article IDs."""
 
     def __init__(self) -> None:
         self.items: list[EvalItem] = []
         self.exact_map: dict[str, list[int]] = defaultdict(list)
+        self.query_spellings: dict[str, int] = {}
         self.shingle_map: dict[str, list[int]] = defaultdict(list)
+        self.miracl_dev_articles: set[str] = set()
 
     def add(self, source: str, kind: str, record_id: str, text: str) -> None:
         canon = canonicalize(text)
@@ -78,6 +87,8 @@ class EvalDenyIndex:
             )
         )
         self.exact_map[canon].append(idx)
+        if kind == "query" and re.search(r"[\u0980-\u09ff]", canon):
+            self.query_spellings.setdefault(_fold_bengali_vowel_length(canon), idx)
         for sh in shingles:
             self.shingle_map[sh].append(idx)
 
@@ -88,8 +99,13 @@ class EvalDenyIndex:
             return None
 
         exact_hits = self.exact_map.get(canon)
-        if exact_hits:
-            item = self.items[exact_hits[0]]
+        match_id = (
+            exact_hits[0]
+            if exact_hits
+            else self.query_spellings.get(_fold_bengali_vowel_length(canon))
+        )
+        if match_id is not None:
+            item = self.items[match_id]
             return {
                 "match_type": "exact",
                 "eval_source": item.source,
@@ -139,18 +155,25 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _index_retrieval_eval(index: EvalDenyIndex, sources_dir: Path, name: str) -> None:
+def _index_retrieval_eval(
+    index: EvalDenyIndex, sources_dir: Path, name: str, *, require_complete: bool
+) -> None:
     eval_dir = sources_dir / name
     if not eval_dir.is_dir():
         return
     manifest = json.loads((eval_dir / "manifest.json").read_text(encoding="utf-8"))
     for row in _iter_jsonl(eval_dir / "queries.jsonl"):
         index.add(name, "query", row["id"], row["text"])
+        for style in STYLES:
+            synthetic = romanize(row["text"], style, 0)
+            index.add(name, "query_synthetic", f"{row['id']}:{style}", synthetic)
     if (eval_dir / "queries_latn.jsonl").is_file():
         for row in _iter_jsonl(eval_dir / "queries_latn.jsonl"):
             index.add(name, "query_latn", row["id"], row["text"])
 
     judged_doc_ids = {row["document_id"] for row in _iter_jsonl(eval_dir / "qrels.jsonl")}
+    if name == "miracl-bn-dev":
+        index.miracl_dev_articles.update(doc_id.partition("#")[0] for doc_id in judged_doc_ids)
     if (eval_dir / "documents.jsonl").is_file():
         doc_path = eval_dir / "documents.jsonl"
     elif "corpus_source" in manifest:
@@ -158,23 +181,51 @@ def _index_retrieval_eval(index: EvalDenyIndex, sources_dir: Path, name: str) ->
     else:
         return
 
+    remaining_docs = judged_doc_ids.copy() if require_complete else None
     for row in _iter_jsonl(doc_path):
-        if row["id"] in judged_doc_ids:
-            index.add(name, "judged_doc", row["id"], row["text"])
+        doc_id = row["id"]
+        if doc_id in judged_doc_ids:
+            before = len(index.items)
+            index.add(name, "judged_doc", doc_id, row["text"])
+            if remaining_docs is not None and len(index.items) > before:
+                remaining_docs.discard(doc_id)
+        elif name == "miracl-bn-dev" and doc_id.partition("#")[0] in index.miracl_dev_articles:
+            index.add(name, "article_passage", doc_id, row["text"])
+    if remaining_docs:
+        raise ValueError(f"{name}: missing held-out documents: {', '.join(sorted(remaining_docs))}")
 
 
 def build_eval_index(
-    sources_dir: Path = DATA_SOURCES, banglatok_dir: Path | None = None
+    sources_dir: Path = DATA_SOURCES,
+    banglatok_dir: Path | None = None,
+    *,
+    require_complete: bool = False,
 ) -> EvalDenyIndex:
     index = EvalDenyIndex()
-    for name in ("miracl-bn-dev", "mrtydi-bn-test", "belebele-bn"):
-        _index_retrieval_eval(index, sources_dir, name)
+    for name in RETRIEVAL_EVAL_SOURCES:
+        _index_retrieval_eval(index, sources_dir, name, require_complete=require_complete)
 
-    dak_test = sources_dir / "dakshina-bn-test" / "pairs.jsonl"
-    if dak_test.is_file():
-        for row in _iter_jsonl(dak_test):
-            index.add("dakshina-bn-test", "pair_bn", row["id"], row["bn"])
-            index.add("dakshina-bn-test", "pair_banglish", row["id"], row["banglish"])
+    for pair_source in PAIR_EVAL_SOURCES:
+        pair_path = sources_dir / pair_source / "pairs.jsonl"
+        if pair_path.is_file():
+            for row in _iter_jsonl(pair_path):
+                index.add(pair_source, "pair_bn", row["id"], row["bn"])
+                index.add(pair_source, "pair_banglish", row["id"], row["banglish"])
+
+    if require_complete:
+        covered: dict[str, set[str]] = defaultdict(set)
+        for item in index.items:
+            covered[item.source].add(item.kind)
+        required = {name: {"query", "judged_doc"} for name in RETRIEVAL_EVAL_SOURCES}
+        required["belebele-bn"].add("query_latn")
+        required.update({name: {"pair_bn", "pair_banglish"} for name in PAIR_EVAL_SOURCES})
+        missing = [
+            f"{name} ({', '.join(sorted(kinds - covered[name]))})"
+            for name, kinds in required.items()
+            if not kinds <= covered[name]
+        ]
+        if missing:
+            raise ValueError(f"missing held-out evaluation coverage: {', '.join(missing)}")
 
     if banglatok_dir is not None:
         for split in ("validation", "test"):
@@ -190,6 +241,33 @@ def build_eval_index(
                         )
                     break
     return index
+
+
+def index_wands_holdout(
+    index: EvalDenyIndex,
+    queries: Iterable[dict[str, Any]],
+    qrels: Iterable[dict[str, Any]],
+    documents: Iterable[dict[str, Any]],
+) -> None:
+    """Exclude held-out queries and relevant products without a positive training judgment."""
+    eval_ids: set[str] = set()
+    before = len(index.items)
+    for row in queries:
+        eval_ids.add(row["id"])
+        index.add("wands-en", "query", row["id"], row["text"])
+    if len(index.items) == before:
+        raise ValueError("wands-en: no indexable held-out queries")
+
+    eval_docs: set[str] = set()
+    train_docs: set[str] = set()
+    for row in qrels:
+        if row["grade"] > 0:
+            pool = eval_docs if row["query_id"] in eval_ids else train_docs
+            pool.add(row["document_id"])
+    eval_docs.difference_update(train_docs)
+    for row in documents:
+        if row["id"] in eval_docs:
+            index.add("wands-en", "eval_only_relevant_doc", row["id"], row["text"])
 
 
 def audit_records(

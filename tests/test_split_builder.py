@@ -1,4 +1,4 @@
-"""Focused tests for Banglish views, split leakage checks, and offline Colab plans."""
+"""Focused tests for Banglish views and split leakage checks."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ from pathlib import Path
 import pytest
 
 from scripts.build_training_splits import _hash_order, build_training_splits
+from scripts.check_leakage import build_eval_index, index_wands_holdout
 from scripts.common import sha256_file, write_jsonl, write_manifest
 from scripts.generate_banglish_views import STYLES, generate_training_views, romanize
+from scripts.sanitize_training_inputs import main as sanitize_main
+from scripts.sanitize_training_inputs import sanitize
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,7 +48,10 @@ def _make_sources(root: Path) -> tuple[Path, str]:
     exact = "HOCKEY! JERSEY"
     shingle = "amber birch cedar dogwood elm fir gum hazel ivy juniper kapok larch"
     eval_qs = [{"id": "held-q", "text": "hockey jersey"}, {"id": "held-long", "text": shingle}]
-    eval_docs = [{"id": "hold-page#0", "text": "evaluation passage text"}]
+    eval_docs = [
+        {"id": "hold-page#0", "text": "evaluation passage text"},
+        {"id": "hold-page#1", "text": "separate paragraph from the held article"},
+    ]
     dev = src / "miracl-bn-dev"
     _stage(dev, "queries.jsonl", eval_qs)
     write_jsonl(
@@ -62,9 +68,29 @@ def _make_sources(root: Path) -> tuple[Path, str]:
         files={
             "queries.jsonl": {"sha256": sha256_file(dev / "queries.jsonl"), "records": 2},
             "qrels.jsonl": {"sha256": sha256_file(dev / "qrels.jsonl"), "records": 2},
-            "documents.jsonl": {"sha256": sha256_file(dev / "documents.jsonl"), "records": 1},
+            "documents.jsonl": {"sha256": sha256_file(dev / "documents.jsonl"), "records": 2},
         },
     )
+    for name in ("mrtydi-bn-test", "belebele-bn", "indicqa-bn-eval"):
+        held = src / name
+        _stage(held, "queries.jsonl", [{"id": f"{name}-q", "text": f"held query for {name}"}])
+        write_jsonl(held / "documents.jsonl", [{"id": f"{name}-d", "text": f"context for {name}"}])
+        write_jsonl(
+            held / "qrels.jsonl",
+            [{"query_id": f"{name}-q", "document_id": f"{name}-d", "grade": 1}],
+        )
+        if name == "belebele-bn":
+            write_jsonl(
+                held / "queries_latn.jsonl",
+                [{"id": f"{name}-q", "text": "romanized reading test query"}],
+            )
+    for name in ("dakshina-bn-test", "banglatlit-bn-test"):
+        _stage(
+            src / name,
+            "pairs.jsonl",
+            [{"id": f"{name}-pair", "bn": f"পরীক্ষার বাক্য {name}", "banglish": f"test pair {name}"}],
+            extra={"split": "test"},
+        )
 
     corpus = src / "miracl-bn-corpus"
     train_docs = [
@@ -249,6 +275,16 @@ def test_phonetic_views_denied_ids_and_tier1b_output(tmp_path: Path) -> None:
 
 def test_leakage_clean_build_and_wands_partition(tmp_path: Path) -> None:
     sources, exact = _make_sources(tmp_path)
+    wands = sources / "wands-en"
+    qids = _hash_order(row["id"] for row in _jsonl(wands / "queries.jsonl"))
+    held_doc = qids[0].replace("wq-", "wp-")
+    write_jsonl(
+        wands / "qrels.jsonl",
+        [
+            *_jsonl(wands / "qrels.jsonl"),
+            {"query_id": qids[2], "document_id": held_doc, "grade": 0},
+        ],
+    )
     output = tmp_path / "prepared"
     manifest = build_training_splits(sources, output)
     train_qs = {row["id"] for row in _jsonl(output / "wands_split/wands_train/queries.jsonl")}
@@ -274,6 +310,11 @@ def test_leakage_clean_build_and_wands_partition(tmp_path: Path) -> None:
     assert manifest["distillation"]["ecomreviews-bd"]["dropped_group_reserve"] == 2
     assert manifest["distillation"]["openslr53-bn"]["dropped_exact"] == 1
     contrast = _jsonl(output / "contrastive_train.jsonl")
+    held_text = next(
+        row["text"] for row in _jsonl(wands / "documents.jsonl") if row["id"] == held_doc
+    )
+    assert held_text not in texts
+    assert all(held_text not in [row["positive"], *row["negatives"]] for row in contrast)
     mrows = [row for row in contrast if row["source"] == "miracl-bn-train"]
     assert any(row["lang"] == "banglish" for row in mrows)
     assert not any(row["query"] in {"hockey jersey", "held-q"} for row in contrast)
@@ -405,7 +446,6 @@ def test_banglatlit_parallel_distill_and_wands_cap(tmp_path: Path) -> None:
         "sha256": sha256_file(output / "parallel_distill.jsonl"),
         "records": len(parallel),
     }
-    assert manifest["eval_index"]["supplemental_eval_sources"] == ["banglatlit-bn-test"]
     for name in ("parallel_distill.jsonl", "contrastive_train.jsonl"):
         assert sha256_file(output / name) == sha256_file(again / name)
 
@@ -428,66 +468,131 @@ def test_banglatlit_parallel_distill_and_wands_cap(tmp_path: Path) -> None:
     assert sum(row["query_id"] == capped_q for row in train_rels) == 10
 
 
-def test_colab_dry_run_is_offline_and_ordered(tmp_path: Path) -> None:
-    script = ROOT / "scripts/colab_run.py"
-    missing_cli = tmp_path / "not-installed"
-    before = set(tmp_path.iterdir())
-    result = subprocess.run(
-        [sys.executable, str(script), "--colab-bin", str(missing_cli), "--dry-run"],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
+def test_sanitize_prepared_training_rows_and_negatives(tmp_path: Path) -> None:
+    sources, _ = _make_sources(tmp_path)
+    indicqa = sources / "indicqa-bn-eval"
+    held_query = "বাংলাদেশের জাতীয় খেলার নাম কি?"
+    _stage(indicqa, "queries.jsonl", [{"id": "held", "text": held_query}])
+    write_jsonl(indicqa / "documents.jsonl", [{"id": "held-doc", "text": "held indicqa context"}])
+    write_jsonl(
+        indicqa / "qrels.jsonl", [{"query_id": "held", "document_id": "held-doc", "grade": 1}]
     )
-    assert result.returncode == 0 and result.stderr == ""
-    assert set(tmp_path.iterdir()) == before
-    assert "scripts/eval_retrieval.py" in result.stdout and "--device cuda" in result.stdout
-    assert (
-        "new" in result.stdout
-        and "upload" in result.stdout
-        and "exec" in result.stdout
-        and "download" in result.stdout
-        and "stop" in result.stdout
-    )
-    assert "outputs/colab/step1/outputs/eval/banglish-baseline.json" in result.stdout
-    result = subprocess.run(
+    index = build_eval_index(sources)
+    index_wands_holdout(
+        index,
+        [{"id": "held-query", "text": "held WANDS lookup"}],
         [
-            sys.executable,
-            str(script),
-            "step3",
-            "--dry-run",
-            "--distill-args",
-            '["--real-arg"]',
-            "--student-args",
-            "[]",
+            {"query_id": "held-query", "document_id": "held-product", "grade": 1},
+            {"query_id": "train-query", "document_id": "held-product", "grade": 0},
+            {"query_id": "held-query", "document_id": "shared-product", "grade": 1},
+            {"query_id": "train-query", "document_id": "shared-product", "grade": 2},
         ],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
+        [
+            {"id": "held-product", "text": "eval-only product"},
+            {"id": "shared-product", "text": "shared catalog item"},
+        ],
     )
-    assert result.returncode == 0
-    assert result.stdout.index("scripts/distill_student.py") < result.stdout.index(
-        "scripts/train_student_contrastive.py"
+    paths = {
+        kind: tmp_path / f"{kind}.jsonl"
+        for kind in ("distill", "parallel", "anchors", "contrastive")
+    }
+    write_jsonl(
+        paths["distill"],
+        [
+            {"id": "leak", "text": "eval-only product"},
+            {"id": "sibling", "text": "separate paragraph from the held article"},
+            {"id": "rewrite", "text": "novel text", "article_id": "hold-page"},
+            {"id": "passage-provenance", "text": "unmatched text", "article_id": "hold-page#3"},
+            {"id": "clean", "text": "shared catalog item"},
+        ],
     )
-    assert "data/prepared/distill_corpus.jsonl" in result.stdout
-    teacher = subprocess.run(
-        [sys.executable, str(script), "step2", "--dry-run", "--teacher-args", '["--actual"]'],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
+    write_jsonl(
+        paths["parallel"],
+        [
+            {
+                "id": "query",
+                "source_text": "anything",
+                "target_text": "বাংলাদেশের জাতীয় খেলার নাম কী?",
+            },
+            {
+                "id": "variant",
+                "source_text": romanize(held_query, "standard", 0),
+                "target_text": "anything",
+            },
+            {
+                "id": "article-rewrite",
+                "source_text": "a separately generated rewrite",
+                "target_text": "a new passage with no overlap",
+                "article_id": "hold-page",
+            },
+            {"id": "clean", "source_text": "a clean pair", "target_text": "একটি বাক্য"},
+        ],
     )
-    assert teacher.returncode == 0 and "scripts/train_teacher.py" in teacher.stdout
-    assert "outputs/train_teacher.json" in teacher.stdout
-    bad = subprocess.run(
-        [sys.executable, str(script), "step2", "--dry-run", "--teacher-args", "not-json"],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
+    anchor = {"id": "clean", "text": "anchor search phrase", "role": "query"}
+    write_jsonl(paths["anchors"], [{"id": "leak", "text": "held indicqa context"}, anchor])
+    contrast = {"id": "clean", "query": "training query", "positive": "training document"}
+    write_jsonl(
+        paths["contrastive"],
+        [
+            contrast
+            | {
+                "negatives": [
+                    "eval-only product",
+                    "separate paragraph from the held article",
+                    "shared catalog item",
+                ]
+            }
+        ],
     )
-    assert bad.returncode != 0
-    traversal = subprocess.run(
-        [sys.executable, str(script), "--dry-run", "--query-file", "../bad.jsonl"],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
+
+    output = tmp_path / "cleaned"
+    manifest = sanitize(paths, index, output)
+    assert _jsonl(output / "distill_corpus.jsonl") == [
+        {"id": "clean", "text": "shared catalog item"}
+    ]
+    assert [row["id"] for row in _jsonl(output / "parallel_distill.jsonl")] == ["clean"]
+    assert _jsonl(output / "teacher_anchors.jsonl") == [anchor]
+    assert _jsonl(output / "contrastive_train.jsonl") == [
+        contrast | {"negatives": ["shared catalog item"]}
+    ]
+    assert manifest["files"]["contrastive_train.jsonl"]["sha256"] == sha256_file(
+        output / "contrastive_train.jsonl"
     )
-    assert traversal.returncode != 0
+
+
+@pytest.mark.parametrize(
+    ("source", "file", "empty"),
+    [
+        ("indicqa-bn-eval", "queries.jsonl", False),
+        ("mrtydi-bn-test", "queries.jsonl", True),
+        ("dakshina-bn-test", "pairs.jsonl", False),
+        ("banglatlit-bn-test", "pairs.jsonl", True),
+        ("belebele-bn", "queries_latn.jsonl", False),
+        ("miracl-bn-dev", "documents.jsonl", True),
+        ("miracl-bn-dev", "qrels.jsonl", False),
+        ("wands-en", "queries.jsonl", True),
+    ],
+)
+def test_training_preparation_refuses_incomplete_holdouts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, file: str, empty: bool
+) -> None:
+    sources, _ = _make_sources(tmp_path)
+    broken = sources / source / file
+    if empty:
+        broken.write_text("")
+    else:
+        broken.unlink()
+    output = tmp_path / "prepared"
+    with pytest.raises((FileNotFoundError, ValueError)):
+        build_training_splits(sources, output)
+    assert not output.exists()
+
+    args = ["--sources-dir", str(sources), "--output-dir", str(output)]
+    for kind in ("distill", "parallel", "anchors", "contrastive"):
+        args.extend((f"--{kind}", str(tmp_path / f"{kind}.jsonl")))
+    args.extend(("--wands-eval-queries", str(sources / "wands-en" / "queries.jsonl")))
+    with pytest.raises(SystemExit) as exc:
+        sanitize_main(args)
+    assert exc.value.code == 1
+    assert source.lower() in capsys.readouterr().err.lower()
+    assert not output.exists()

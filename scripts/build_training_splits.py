@@ -24,9 +24,10 @@ from scripts.check_leakage import (  # noqa: E402
     EvalDenyIndex,
     build_eval_index,
     canonicalize,
+    index_wands_holdout,
 )
 from scripts.common import DATA_DIR, DATA_SOURCES, sha256_file, write_jsonl, write_manifest  # noqa: E402
-from scripts.generate_banglish_views import STYLES, generate_training_views, iter_jsonl, romanize  # noqa: E402
+from scripts.generate_banglish_views import generate_training_views, iter_jsonl  # noqa: E402
 
 REQUIRED = (
     "wands-en",
@@ -43,7 +44,6 @@ OPTIONAL = (
     "bnsentmix-bn",
     "tbolid-bn",
 )
-EVAL_SOURCES = ("miracl-bn-dev", "mrtydi-bn-test", "dakshina-bn-test", "belebele-bn")
 
 
 def _source(root: Path, name: str) -> Path:
@@ -137,44 +137,13 @@ def build_training_splits(
     for row in wdocs:
         _text(row, "text", wdir / "documents.jsonl")
 
-    index = build_eval_index(sources_dir=sources_dir)
-    if not index.items:
-        raise ValueError("Eval deny index is empty; stage evaluation datasets first")
-    # build_eval_index does not cover BanglaTLit; index its held-out pairs when staged.
-    banglatlit_test = sources_dir / "banglatlit-bn-test" / "pairs.jsonl"
-    if banglatlit_test.is_file():
-        for row in iter_jsonl(banglatlit_test):
-            rid = str(row["id"])
-            index.add("banglatlit-bn-test", "pair_bn", rid, _text(row, "bn", banglatlit_test))
-            index.add(
-                "banglatlit-bn-test",
-                "pair_banglish",
-                rid,
-                _text(row, "banglish", banglatlit_test),
-            )
+    index = build_eval_index(sources_dir=sources_dir, require_complete=True)
+    index_wands_holdout(index, (row for row in wqueries if row["id"] in eval_ids), wrels, wdocs)
     deny_ids = {
         item.record_id
         for item in index.items
         if item.kind in {"query", "query_latn", "pair_bn", "pair_banglish"}
     }
-    for qid in eval_ids:
-        index.add("wands-en", "query", qid, wmap_text[qid])
-        deny_ids.add(qid)
-
-    dev_pages: set[str] = set()
-    dev = sources_dir / "miracl-bn-dev"
-    if dev.is_dir():
-        dev_pages = {
-            str(row["document_id"]).split("#", 1)[0] for row in iter_jsonl(dev / "qrels.jsonl")
-        }
-    for name in EVAL_SOURCES:
-        queryfile = sources_dir / name / "queries.jsonl"
-        if queryfile.is_file():
-            for row in iter_jsonl(queryfile):
-                for style in STYLES:
-                    romanized = romanize(str(row["text"]), style, 0)
-                    if romanized:
-                        index.add(name, "query_synthetic", f"{row['id']}:{style}", romanized)
 
     temp_parent = output_dir.parent
     temp_parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +193,7 @@ def build_training_splits(
                 if (
                     name == "wikipedia-bn"
                     and group.startswith("wiki-bn:")
-                    and group.split(":", 1)[1] in dev_pages
+                    and group.split(":", 1)[1] in index.miracl_dev_articles
                 ):
                     reason = reason or "article"
                 if reason and group not in bad:
@@ -265,7 +234,10 @@ def build_training_splits(
                     stats["dropped_group_reserve"] += 1
                 else:
                     stats["retained_rows"] += 1
-                    distill.append({"id": f"{name}:{rid}", "text": row["text"], "source": name})
+                    example = {"id": f"{name}:{rid}", "text": row["text"], "source": name}
+                    if name == "wikipedia-bn" and group.startswith("wiki-bn:"):
+                        example["article_id"] = group.split(":", 1)[1]
+                    distill.append(example)
             stats["dropped_leakage"] = (
                 stats["dropped_exact"] + stats["dropped_shingle"] + stats["dropped_group_leakage"]
             )
@@ -353,17 +325,20 @@ def build_training_splits(
             positive: str,
             negatives: list[str],
             view: str,
+            *,
+            article_id: str | None = None,
         ) -> None:
-            contrast.append(
-                {
-                    "id": f"{source}:{qid}:{view}",
-                    "query": query,
-                    "positive": positive,
-                    "negatives": negatives,
-                    "lang": lang,
-                    "source": source,
-                }
-            )
+            record = {
+                "id": f"{source}:{qid}:{view}",
+                "query": query,
+                "positive": positive,
+                "negatives": negatives,
+                "lang": lang,
+                "source": source,
+            }
+            if article_id is not None:
+                record["article_id"] = article_id
+            contrast.append(record)
 
         miracl = paths["miracl-bn-train"]
         mmanifest = manifests["miracl-bn-train"]
@@ -405,7 +380,7 @@ def build_training_splits(
         for did, text in mdocs.items():
             article = did.split("#", 1)[0]
             reason = _match(index, text)
-            if article in dev_pages:
+            if article in index.miracl_dev_articles:
                 article_bad.add(article)
                 doc_stats["dropped_article_leakage"] += 1
             elif reason:
@@ -477,7 +452,14 @@ def build_training_splits(
             before = len(contrast)
             for did, text in positives:
                 append_record(
-                    "miracl-bn-train", qid, query, "bn", text, negatives[:4], f"native:{did}"
+                    "miracl-bn-train",
+                    qid,
+                    query,
+                    "bn",
+                    text,
+                    negatives[:4],
+                    f"native:{did}",
+                    article_id=did.partition("#")[0],
                 )
             for style, view in accepted_views:
                 for did, text in positives:
@@ -489,6 +471,7 @@ def build_training_splits(
                         text,
                         negatives[:4],
                         f"{style}:{did}",
+                        article_id=did.partition("#")[0],
                     )
             mstats["output_rows"] += len(contrast) - before
         mstats["synthetic_views"] = vst
@@ -643,16 +626,14 @@ def build_training_splits(
                 },
             }
         ecom_groups = set(group_of["ecomreviews-bd"].values())
-        missing_eval = [name for name in EVAL_SOURCES if not (sources_dir / name).is_dir()]
         manifest = {
             "seed": 0,
             "sources": source_meta,
             "eval_index": {
                 "items": len(index.items),
-                "missing_eval_sources": missing_eval,
-                "supplemental_eval_sources": ["banglatlit-bn-test"]
-                if banglatlit_test.is_file()
-                else [],
+                "wands_eval_only_relevant_docs": sum(
+                    item.kind == "eval_only_relevant_doc" for item in index.items
+                ),
                 "shingle_words": SHINGLE_WORDS,
                 "min_shared_shingles": MIN_SHARED_SHINGLES,
                 "min_containment": MIN_CONTAINMENT,

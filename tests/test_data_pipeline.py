@@ -179,3 +179,46 @@ def test_leakage_audit_exact_shingle_and_clean() -> None:
     assert report["total_hits"] == 2
     assert report["buckets"]["query"] == {"scanned": 1, "exact": 1}
     assert report["buckets"]["document"] == {"scanned": 2, "shingle": 1}
+
+
+def test_canonicalize_preserves_bengali_marks_and_indexes_indicqa(tmp_path: Path) -> None:
+    from scripts.check_leakage import build_eval_index, canonicalize
+
+    assert canonicalize("আমি") != canonicalize("আম")
+    sources = tmp_path / "sources"
+    for name in ("indicqa-bn-eval",):
+        d = sources / name
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({"source": name}), encoding="utf-8")
+        (d / "queries.jsonl").write_text(
+            json.dumps({"id": "iq-1", "text": "মঙ্গল পাণ্ডে কে ছিলেন?"}) + "\n", encoding="utf-8"
+        )
+        (d / "documents.jsonl").write_text(
+            json.dumps({"id": "id-1", "text": "মঙ্গল পাণ্ডে সিপাহী বিদ্রোহের সৈনিক ছিলেন।"}) + "\n",
+            encoding="utf-8",
+        )
+        (d / "qrels.jsonl").write_text(
+            json.dumps({"query_id": "iq-1", "document_id": "id-1", "grade": 1}) + "\n",
+            encoding="utf-8",
+        )
+    bt = sources / "banglatlit-bn-test"
+    bt.mkdir(parents=True)
+    (bt / "pairs.jsonl").write_text(
+        json.dumps({"id": "bt-1", "bn": "আমার সোনার বাংলা", "banglish": "amar sonar bangla"}) + "\n",
+        encoding="utf-8",
+    )
+    idx = build_eval_index(sources)
+    assert idx.match("মঙ্গল পাণ্ডে কে ছিলেন?")["eval_source"] == "indicqa-bn-eval"
+    assert idx.match("amar sonar bangla")["eval_source"] == "banglatlit-bn-test"
+
+
+@pytest.mark.parametrize("joiner", ["\u200c", "\u200d"])
+def test_leakage_matches_joiner_variants(joiner: str) -> None:
+    index = EvalDenyIndex()
+    index.add("indicqa-bn-eval", "query", "held", f"ক্{joiner}ষ কে ছিলেন?")
+    report = audit_records(
+        index,
+        [("query", "duplicate", "ক্ষ কে ছিলেন?"), ("query", "different", "ক্ষ কী ছিলেন?")],
+    )
+    assert report["total_hits"] == 1
+    assert report["examples"][0]["record_id"] == "duplicate"

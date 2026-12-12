@@ -31,6 +31,7 @@ Used to distill the fine-tuned teacher into the compact `bn-bpe-28k` student acr
 
 - **Already staged locally:** `banglatok-reuse/wikipedia-bn` (`129,785` docs, `CC-BY-SA-3.0`), `openslr53-bn` (`218,703` transcripts, `CC-BY-SA-4.0`), `ecomreviews-bd` (`20,301` reviews across 292 product groups, `CC-BY-4.0`).
 - **Additional permissive Banglish & code-mixed pools:** `BanglaTLit-PT.txt` (`~245.7k` natural Banglish comments, deduped against `val`/`test`), `HuggingFaceFW/fineweb-2` (`ben_Latn`, `10,600` web documents, `ODC-By-1.0`), `Nishita2000/BnSentMix` (`~20k` natural code-mixed comments, `MIT`/`CC-BY-4.0`), `LanguageTechnologyLab/TB-OLID` (`5,000` natural Banglish comments, `CC-BY-4.0`).
+- **MIRACL `bn` corpus expansion (`miracl-bn-corpus` label):** `scripts/build_distill_corpus.py` adds N passages from the staged `miracl-bn-corpus` (`297,265` Bengali Wikipedia passages, `Apache-2.0`) to an existing prepared `distill_corpus.jsonl` in seeded hash order. It skips every passage from a `MIRACL dev` judged article, any passage the held-out deny index matches, text already in the four training files, and passages shorter than 40 or longer than 1,500 characters. Each row carries `article_id`. The new manifest records exclusion counts by reason.
 
 ## 4. Hard Exclusions & Anti-Leakage Rules
 
@@ -39,4 +40,10 @@ Used to distill the fine-tuned teacher into the compact `bn-bpe-28k` student acr
 3. **Never include NC / NC-SA datasets in training or permissive model evaluation:** Exclude `BanglishRev` (eval-only/NC-SA), `BanglaRQA` (`CC-BY-NC-SA-4.0`), `eyasir2047/NCTB-QA` (`CC-BY-NC-4.0`), `csebuetnlp/xnli_bn` (`CC-BY-NC-SA-4.0`), `MixSarc` (`CC-BY-NC-SA-4.0`), and `samanantar` (quarantined in `data/sources/research-only/`).
 4. **Never touch `banglatok` private data:** Do not access or copy `banglatok`'s private speech transcripts (`2,649` train + held-out), its `2,330` private-derived synthetic Banglish rows, or the combined `58k`/`28k` training JSONLs.
 5. **Never use noisy/misnamed aggregators:** Exclude `BanglaDual` (85% Wikipedia + overlaps BanglaTLit/Dakshina) and `csebuetnlp/banglishbert` (native Bengali + English, not Romanized Banglish).
-6. **Verify overlap with `scripts/check_leakage.py`:** Before any distillation or training run, run exact canonical + 8-word shingle containment checks against the Eval Deny Index (`miracl-bn-dev`, `mrtydi-bn-test`, `dakshina-bn-test`, `belebele-bn`) and remove any matching train/unlabeled records at the article/group level.
+6. **Check the actual training files.** Preparation and sanitization require MIRACL dev, Mr. TyDi test, IndicQA, both Belebele query scripts, Dakshina test, BanglaTLit test, and held-out WANDS queries. They reject exact and near-duplicate overlap. Exact matching ignores zero-width joiners without dropping Bengali combining marks. WANDS products relevant only to held-out queries are excluded. Products with positive training judgments can remain in the shared corpus.
+
+After adding synthetic or separately assembled rows, run `scripts/sanitize_training_inputs.py` with `--distill`, `--parallel`, `--anchors`, and `--contrastive`. For a row derived from a known MIRACL Bengali Wikipedia article, supply its page ID as `article_id`. The sanitizer rejects held-out article IDs and matches text against other staged passages from the same articles. A rewrite with no article ID and no detectable text overlap cannot be checked for article provenance.
+
+Use `--output-dir` to write filtered files and a checksum manifest without overwriting the inputs. Use `--check` to reject inputs that require filtering. A cleaned split does not make a checkpoint trained on the old split clean.
+
+Select checkpoints on development data. Use a separate test split only after selection. Repeated scores on a test split used to choose a checkpoint are not independent confirmation.
