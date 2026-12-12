@@ -22,12 +22,19 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
 from scripts.metrics import evaluate_rankings  # noqa: E402
 
-DEFAULT_MODEL = "intfloat/multilingual-e5-base"
+DEFAULT_MODEL = str(REPO_ROOT / "models" / "bangla-embed-28k-compact")
 DEFAULT_QUERY_PREFIX = "query: "
 DEFAULT_PASSAGE_PREFIX = "passage: "
 POOLING_CHOICES = ("mean", "cls")
 OUTPUT_DIR = REPO_ROOT / "outputs" / "eval"
 Embedder = Callable[[list[str]], np.ndarray]
+
+
+def resolve_model_selection(model: str) -> tuple[str, str]:
+    if model != DEFAULT_MODEL:
+        return model, model
+    checkpoint = Path(model).resolve()
+    return str(checkpoint), checkpoint.name
 
 
 @dataclass
@@ -385,8 +392,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--candidate-mode", choices=("full", "judged"), default="full")
     parser.add_argument("--name", help="report filename stem")
     args = parser.parse_args(argv)
+    args.model, model_label = resolve_model_selection(args.model)
     default_name = "__".join(
-        (args.model, args.source, Path(args.query_file or "queries").stem, args.candidate_mode)
+        (model_label, args.source, Path(args.query_file or "queries").stem, args.candidate_mode)
     )
     name = args.name if args.name is not None else re.sub(r"[^\w.-]+", "-", default_name)
     if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:

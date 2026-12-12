@@ -27,6 +27,7 @@ from scripts.eval_retrieval import (  # noqa: E402
     evaluate_dataset,
     load_dataset,
     load_encoder,
+    resolve_model_selection,
 )
 
 OUTPUT_DIR = REPO_ROOT / "outputs" / "benchmarks"
@@ -128,6 +129,30 @@ def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def log_wandb(report: Mapping[str, Any], *, project: str, group: str | None) -> str | None:
+    """Log one suite report as a W&B eval run named by its tag; return the run URL."""
+    import wandb
+
+    metrics = {
+        f"{name}/{metric}": row[metric]
+        for name, row in report["benchmarks"].items()
+        for metric, _ in METRICS
+    }
+    metrics |= {f"summary/{key}": value for key, value in report["summary"].items()}
+    metrics |= {f"summary/{key}": report[key] for key in COUNTERS}
+    run = wandb.init(
+        project=project,
+        group=group,
+        name=report["tag"],
+        job_type="eval",
+        config={"suite": report["suite"], **report["model"]},
+    )
+    run.log(metrics)
+    url = run.url
+    run.finish()
+    return url
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -141,6 +166,10 @@ def main(argv: list[str] | None = None) -> None:
     add_encoder_arguments(parser)
     parser.add_argument("--tag", help="report filename stem")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
+    parser.add_argument(
+        "--wandb-project", help="log metrics to this W&B project (off when omitted)"
+    )
+    parser.add_argument("--wandb-group", help="W&B group (experiment id)")
     args = parser.parse_args(argv)
 
     if args.compare:
@@ -149,7 +178,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    default_tag = re.sub(r"[^\w.-]+", "-", f"{args.model}__{args.suite}")
+    args.model, model_label = resolve_model_selection(args.model)
+    default_tag = re.sub(r"[^\w.-]+", "-", f"{model_label}__{args.suite}")
     tag = args.tag if args.tag is not None else default_tag
     if not re.fullmatch(r"[\w.-]+", tag) or tag in {".", ".."}:
         parser.error("--tag must be a filename stem (letters, numbers, _, -, .)")
@@ -231,6 +261,9 @@ def main(argv: list[str] | None = None) -> None:
     path = args.output_dir / f"{tag}.json"
     write_manifest(path, report)
     print(f"\n{render_markdown([report])}\n\nReport: {path}")
+    if args.wandb_project is not None:
+        url = log_wandb(report, project=args.wandb_project, group=args.wandb_group)
+        print(f"W&B: {url}")
 
 
 if __name__ == "__main__":

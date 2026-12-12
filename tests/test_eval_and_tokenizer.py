@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from math import log2
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,6 +91,91 @@ def test_export_hf_prints_artifact_hashes(
         path = output / name
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         assert f"{digest}  {path}" in stdout.splitlines()
+
+
+def test_vocab_transplant_preserves_pinned_token_boundaries(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer
+    from tokenizers.models import Unigram
+    from tokenizers.pre_tokenizers import Metaspace, Sequence, WhitespaceSplit
+
+    from src.bangla_embeddings.student import (
+        export_student_hf_tokenizer,
+        init_student_from_pretrained,
+    )
+
+    export_student_hf_tokenizer(tmp_path)
+    student_tokenizer = transformers.AutoTokenizer.from_pretrained(tmp_path)
+    tokens = ["<s>", "<pad>", "</s>", "<unk>", "<mask>", "the", "▁the", "a", "▁a", "▁"]
+    ids = {token: index for index, token in enumerate(tokens)}
+    backend = Tokenizer(Unigram([(token, 0.0) for token in tokens], unk_id=ids["<unk>"]))
+    backend.pre_tokenizer = Sequence([WhitespaceSplit(), Metaspace()])
+    source_tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        eos_token="</s>",
+        unk_token="<unk>",
+        pad_token="<pad>",
+        mask_token="<mask>",
+    )
+    dims = dict(hidden_size=8, num_attention_heads=2, num_hidden_layers=1, intermediate_size=16)
+    source = transformers.XLMRobertaModel(
+        transformers.XLMRobertaConfig(vocab_size=len(tokens), pad_token_id=1, **dims),
+        add_pooling_layer=False,
+    )
+    student = transformers.RobertaModel(
+        transformers.RobertaConfig(
+            vocab_size=27_776, pad_token_id=0, bos_token_id=2, eos_token_id=3, **dims
+        ),
+        add_pooling_layer=False,
+    )
+    student.config.mask_token_id = 27_760
+    source_rows = source.embeddings.word_embeddings.weight.detach()
+    source_rows.copy_(torch.arange(source_rows.numel()).reshape_as(source_rows))
+    student_rows = student.embeddings.word_embeddings.weight.detach()
+    invalid_bytes = student_tokenizer.convert_tokens_to_ids(
+        [f"<0x{byte:02X}>" for byte in range(0x80, 0x100)]
+    )
+    initial_invalid_rows = -torch.arange(1, 129, dtype=student_rows.dtype)[:, None].expand(-1, 8)
+    student_rows[invalid_bytes] = initial_invalid_rows
+
+    source_tokenizer.pad_token = "<s>"
+    with pytest.raises(ValueError):
+        init_student_from_pretrained(student, student_tokenizer, source, source_tokenizer)
+    source_tokenizer.pad_token = "<pad>"
+    summary = init_student_from_pretrained(student, student_tokenizer, source, source_tokenizer)
+
+    assert source_tokenizer.encode("the", add_special_tokens=False) == [ids["▁the"]]
+    for student_piece, source_piece in {
+        "the": "the",
+        " the": "▁the",
+        "a": "a",
+        " a": "▁a",
+        "<0x61>": "a",
+        " ": "▁",
+        "<0x20>": "▁",
+        "<pad>": "<pad>",
+        "<s>": "<s>",
+        "</s>": "</s>",
+        "<unk>": "<unk>",
+        "<mask>": "<mask>",
+    }.items():
+        torch.testing.assert_close(
+            student_rows[student_tokenizer.convert_tokens_to_ids(student_piece)],
+            source_rows[ids[source_piece]],
+        )
+    torch.testing.assert_close(student_rows[invalid_bytes], initial_invalid_rows)
+    torch.testing.assert_close(
+        student_rows[student_tokenizer.convert_tokens_to_ids(" a movie")],
+        (source_rows[ids["▁a"]] + source_rows[ids["▁"]]) / 2,
+    )
+    global_mean = source_rows.mean(dim=0)
+    torch.testing.assert_close(
+        student_rows[student_tokenizer.convert_tokens_to_ids("আমি")], global_mean
+    )
+    torch.testing.assert_close(student_rows[-1], global_mean)
+    assert 0 < summary["matched_tokens"] < summary["total_regular_tokens"] - len(invalid_bytes)
 
 
 def test_chunked_top_k_matches_dense_order() -> None:
@@ -297,6 +383,7 @@ def test_benchmark_suite_reports_and_compares(
 
     monkeypatch.setattr(benchmark_suite, "load_dataset", load)
     monkeypatch.setattr(benchmark_suite, "load_encoder", load_encoder_stub)
+    monkeypatch.setitem(sys.modules, "wandb", None)  # no --wandb-project: never imported
     common = ["--query-prefix", "", "--passage-prefix", "", "--output-dir", str(tmp_path)]
     fast_path, full_path = tmp_path / "fast-run.json", tmp_path / "full-run.json"
     benchmark_suite.main([*common, "--suite", "fast", "--tag", "fast-run"])
@@ -312,6 +399,32 @@ def test_benchmark_suite_reports_and_compares(
     assert synthetic not in fast["benchmarks"]
     assert full["benchmarks"][synthetic]["ndcg@10"] == 1
     assert full["benchmarks"][synthetic]["synthetic"] is True
+
+    logged = []
+
+    class Run:
+        url = "https://wandb.example/run"
+
+        def __init__(self, **kwargs):
+            logged.append(kwargs)
+
+        def log(self, values):
+            logged.append(values)
+
+        def finish(self):
+            logged.append("finished")
+
+    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=Run))
+    wandb_args = ["--wandb-project", "proj", "--wandb-group", "exp"]
+    benchmark_suite.main([*common, "--suite", "full", "--tag", "logged", *wandb_args])
+    init, metrics, finished = logged
+    assert init["project"] == "proj" and init["group"] == "exp"
+    assert init["name"] == "logged" and init["job_type"] == "eval"
+    assert metrics[f"{synthetic}/ndcg@10"] == 1
+    assert metrics["belebele-bn/mrr@10"] == 1
+    assert metrics["summary/wands_en_ndcg10"] == 1
+    assert metrics["summary/errors"] == 0 and metrics["summary/num_benchmarks"] == 8
+    assert finished == "finished"
 
     capsys.readouterr()
     benchmark_suite.main(["--compare", str(fast_path), str(full_path)])

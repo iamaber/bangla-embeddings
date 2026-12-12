@@ -33,12 +33,19 @@ Notes before locking student weights:
 ## Step 1: Baseline retrieval
 
 ```sh
-uv run --extra eval python scripts/eval_retrieval.py --source miracl-bn-dev --name e5-base-miracl-bn
+uv run --extra eval python scripts/eval_retrieval.py --source miracl-bn-dev \
+  --model intfloat/multilingual-e5-base --name e5-base-miracl-bn
 uv run --extra eval python scripts/eval_retrieval.py --source belebele-bn \
-  --query-file queries_latn.jsonl --name e5-base-belebele-latn
+  --model intfloat/multilingual-e5-base --query-file queries_latn.jsonl --name e5-base-belebele-latn
 ```
 
-The default uses the original `intfloat/multilingual-e5-base` encoder and tokenizer. Use `--model` to evaluate another encoder and set `--query-prefix` and `--passage-prefix` to match it. `--device auto` prefers CUDA, then MPS, then CPU.
+The retrieval and benchmark commands default to the student installed at
+`models/bangla-embed-28k-compact/` (currently the 12-layer, 768-d `bn-bpe-28k` student; the path
+name predates the switch from 6 layers). The checkpoint is not in Git. Install it at that path or
+pass `--model` to use another encoder. Set `--query-prefix` and `--passage-prefix` to match
+the encoder. `--device auto` prefers CUDA, then MPS, then CPU.
+Reports from the default model use the installed checkpoint's name, so switching the default
+to a new checkpoint directory does not overwrite reports from the previous default.
 
 `--candidate-mode full` searches the entire corpus, including unjudged documents. `judged` reranks only documents judged for each query (including grade 0); don't compare its scores directly with `full`. Use `full` for `dakshina-bn-test`: each Latin-script query has one paired Bengali gold document. WANDS is staged unsplit; pass a held-out query file with matching IDs if using WANDS for training as well.
 
@@ -47,7 +54,7 @@ Reports go to `outputs/eval/<name>.json`. Throughput measures batched encoding; 
 ## Compute split
 
 - **Local (`Apple M5 Air, 24 GB`):** Data preparation, leakage/manifest checks, tokenizer export, smoke tests, and standardized local CPU/MPS latency and retrieval evaluation.
-- **Remote GPU (`Colab CLI`):** Teacher fine-tuning, unlabeled corpus distillation, optional MLM warm-start, and student contrastive training.
+- **Remote GPU (`Colab CLI` / `Modal`):** Teacher fine-tuning, unlabeled corpus distillation, contrastive polish, checkpoint souping, and full-suite GPU evaluation (see [docs/COLAB_WORKFLOW.md](docs/COLAB_WORKFLOW.md)).
 
 ## Data and evaluation guardrails
 
