@@ -18,6 +18,7 @@ eval = [
     "sentence-transformers>=3.0",
     "torch>=2.4",
     "transformers>=4.45",
+    "wandb>=0.31.3",
 ]
 dev = [
     "pytest>=8.0",
