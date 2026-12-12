@@ -8,6 +8,9 @@ import math
 import os
 import random
 import shutil
+import sys
+from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,7 +42,12 @@ def _sha(path: Path) -> str:
 
 def test_presets_have_pinned_dimensions_and_token_ids() -> None:
     presets = _student()
-    expected = {"tiny": (4, 384, 6), "small": (6, 512, 8), "compact": (6, 768, 12)}
+    expected = {
+        "tiny": (4, 384, 6),
+        "small": (6, 512, 8),
+        "compact": (6, 768, 12),
+        "base": (12, 768, 12),
+    }
     assert set(presets) == set(expected)
     for name, (layers, width, heads) in expected.items():
         config = presets[name]
@@ -147,6 +155,9 @@ def test_info_nce_loss_logits_validation_and_gradients() -> None:
         expected_per_query / 0.5, torch.arange(2)
     )
     assert torch.allclose(info_nce_loss(q, p, per_query, temperature=0.5), expected_per_query)
+    mask = torch.ones((2, 2), dtype=torch.bool)
+    assert info_nce_loss(q, p, temperature=1e10, false_negative_mask=mask).item() == 0
+    assert mask.all()
     loss.backward()
     assert q.grad is not None and torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0
     assert math.isfinite(float(loss.detach()))
@@ -264,16 +275,34 @@ def test_parallel_distillation_trains_both_sides_against_target(
         "cos_weight": 0.5,
     }
     objective = distill_student.distillation_batch_loss
-    direct = objective("student", None, "teacher", None, rows, [1, 2], sim_weight=0, **kwargs)
+    teachers = [distill_student.Teacher("teacher", None, "mean", 1.0)]
+    direct = objective("student", None, teachers, rows, [1, 2], sim_weight=0, **kwargs)
     assert direct.item() == pytest.approx(0.3)
     direct.backward()
     assert student_source.grad is not None and student_source.grad.abs().sum() > 0
     assert student_target.grad is not None and student_target.grad.abs().sum() > 0
     assert teacher_target.grad is None and teacher_mono.grad is None
-    with_relation = objective(
-        "student", None, "teacher", None, rows, [1, 2], sim_weight=1, **kwargs
-    )
+    with_relation = objective("student", None, teachers, rows, [1, 2], sim_weight=1, **kwargs)
     assert with_relation.item() > direct.item()
+
+
+def test_aligned_projection_recovers_rotated_student_and_keeps_teacher_geometry() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.distill_student import aligned_projection
+
+    generator = torch.Generator().manual_seed(0)
+    subspace = torch.linalg.qr(torch.randn(12, 8, generator=generator)).Q.T
+    rotation = torch.linalg.qr(torch.randn(8, 8, generator=generator)).Q
+    latent = torch.nn.functional.normalize(torch.randn(64, 8, generator=generator), dim=-1)
+    teacher = latent @ subspace
+    student = latent @ rotation
+    projection, energy = aligned_projection(teacher, student)
+    assert energy == pytest.approx(1.0)
+    assert torch.allclose(teacher @ projection, student, atol=1e-5)
+    narrow = teacher[:, :4]
+    lifted, energy = aligned_projection(narrow, student)
+    assert energy == pytest.approx(1.0)
+    assert torch.allclose((narrow @ lifted) @ (narrow @ lifted).T, narrow @ narrow.T, atol=1e-5)
 
 
 def test_masked_pooling_handles_padding_nonfinite_and_empty_rows() -> None:
@@ -372,6 +401,7 @@ def test_max_steps_reports_loss_over_processed_rows(tmp_path: Path) -> None:
         seed=42,
         max_steps=1,
         log_every=1,
+        wandb_project=None,
     )
     model = torch.nn.Linear(1, 1)
     seen = []
@@ -387,10 +417,243 @@ def test_max_steps_reports_loss_over_processed_rows(tmp_path: Path) -> None:
     assert loss == pytest.approx(sum(seen) / len(seen))
 
 
-def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(
+    ("overflow_windows", "expected_loss"), [(1, 5.5), (2, 6.5), (3, 7.5), (4, None)]
+)
+def test_fp16_overflow_does_not_spend_update_or_scheduler_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    overflow_windows: int,
+    expected_loss: float | None,
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts.train_teacher import open_jsonl, run_training
+
+    path = tmp_path / "overflow.jsonl"
+    _write_jsonl(path, [{"id": i, "text": str(i), "source": "test"} for i in range(4)])
+    args = SimpleNamespace(
+        epochs=2,
+        batch_size=1,
+        grad_accum_steps=2,
+        lr=0.01,
+        weight_decay=0.0,
+        warmup_steps=0,
+        seed=42,
+        max_steps=2,
+        log_every=1,
+        wandb_project=None,
+    )
+    scaler = torch.amp.GradScaler("cpu")
+    monkeypatch.setattr(torch.amp, "GradScaler", lambda _: scaler)
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+    before = model.weight.item()
+    cpu_to = model.to
+    monkeypatch.setattr(model, "to", lambda *, device, dtype: cpu_to(device="cpu", dtype=dtype))
+    runtime = torch.device("cuda"), "fp16", nullcontext
+    calls = 0
+
+    def loss_fn(rows, indexes):
+        nonlocal calls
+        calls += 1
+        weight = model.weight.sum()
+        if calls % 2 == 1 and calls <= 2 * overflow_windows:
+            return weight * float("inf")
+        return weight - weight.detach() + calls
+
+    with open_jsonl(path, schema="text") as data:
+        if overflow_windows == 4:
+            with pytest.raises(ValueError, match="without a successful optimizer update"):
+                run_training(model, data, args, runtime, loss_fn)
+            assert calls == 8
+            assert model.weight.item() == before
+            assert not capsys.readouterr().out
+            return
+        steps, loss = run_training(model, data, args, runtime, loss_fn)
+
+    assert steps == min(2, 4 - overflow_windows)
+    assert calls == min(8, (overflow_windows + 2) * 2)
+    assert loss == pytest.approx(expected_loss)
+    assert model.weight.item() == pytest.approx(before - 0.01 - 0.005 * (steps == 2))
+    step_logs = [line for line in capsys.readouterr().out.splitlines() if line.startswith("step ")]
+    assert step_logs == [
+        f"step {i + 1}/2: loss={2 * (overflow_windows + i) + 1.5:.6f} lr={lr:.3e}"
+        for i, lr in enumerate((0.005, 0.0)[:steps])
+    ]
+
+
+def test_encode_texts_pools_cls_or_masked_mean() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.train_teacher import encode_texts
+
+    hidden = torch.tensor([[[3.0, 4.0], [1.0, 0.0], [100.0, 100.0]]])
+    mask = torch.tensor([[1, 1, 0]])
+
+    class Tokenizer:
+        model_max_length = 8
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": torch.zeros_like(mask), "attention_mask": mask}
+
+    def model(**inputs):
+        return SimpleNamespace(last_hidden_state=hidden)
+
+    def encode(pooling):
+        pooled = encode_texts(
+            model, Tokenizer(), ["x"], device="cpu", max_length=8, pooling=pooling
+        )
+        return pooled[0].tolist()
+
+    assert encode("cls") == pytest.approx([0.6, 0.8])
+    mean = [2.0 / math.sqrt(8.0), 2.0 / math.sqrt(8.0)]  # padding row excluded
+    assert encode("mean") == pytest.approx(mean)
+
+
+def test_distillation_pools_only_the_teacher_with_teacher_pooling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts import distill_student
+
+    poolings = {}
+
+    def encode_texts(model, tokenizer, texts, *, pooling="mean", **kwargs):
+        poolings[model] = pooling
+        return torch.nn.functional.normalize(torch.ones(len(texts), 2), dim=-1)
+
+    monkeypatch.setattr(distill_student, "encode_texts", encode_texts)
+    distill_student.distillation_batch_loss(
+        "student",
+        None,
+        [distill_student.Teacher("teacher", None, "cls", 1.0)],
+        [{"text": "একক"}],
+        [0],
+        device=torch.device("cpu"),
+        max_length=16,
+        projection=None,
+        prefix_mode="none",
+        mse_weight=1.0,
+        cos_weight=0.5,
+        sim_weight=0.0,
+    )
+    assert poolings == {"teacher": "cls", "student": "mean"}
+
+
+def test_teacher_ensemble_cosines_are_the_weighted_teacher_cosines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts import distill_student
+
+    generator = torch.Generator().manual_seed(0)
+    embeddings = {
+        name: torch.nn.functional.normalize(torch.randn(5, width, generator=generator), dim=-1)
+        for name, width in (("e5", 6), ("bge", 9))
+    }
+    monkeypatch.setattr(
+        distill_student, "encode_texts", lambda model, tokenizer, texts, **kwargs: embeddings[model]
+    )
+    teachers = [
+        distill_student.Teacher("e5", None, "mean", 0.25),
+        distill_student.Teacher("bge", None, "cls", 0.75),
+    ]
+    joint = distill_student.encode_teachers(teachers, ["t"] * 5, device="cpu", max_length=8)
+    expected = 0.25 * embeddings["e5"] @ embeddings["e5"].T + 0.75 * (
+        embeddings["bge"] @ embeddings["bge"].T
+    )
+    assert torch.allclose(joint @ joint.T, expected, atol=1e-6)
+
+
+def _wandb_training_args(**overrides):
+    values = {
+        "epochs": 1,
+        "batch_size": 1,
+        "grad_accum_steps": 1,
+        "lr": 0.001,
+        "weight_decay": 0.0,
+        "warmup_steps": 0,
+        "seed": 42,
+        "max_steps": 2,
+        "log_every": 1,
+        "data_manifest": None,
+        "wandb_project": None,
+        "wandb_group": None,
+        "wandb_name": None,
+    }
+    return SimpleNamespace(**(values | overrides))
+
+
+def _train_two_steps(tmp_path: Path, args) -> tuple[int, float]:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts.train_teacher import open_jsonl, prepare_training, run_training
+
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [{"id": i, "text": str(i + 1), "source": "test"} for i in range(2)])
+    model = torch.nn.Linear(1, 1)
+
+    def loss_fn(rows, indexes):
+        return model.weight.sum() * 0 + float(rows[0]["text"])
+
+    with open_jsonl(path, schema="text") as data:
+        return run_training(model, data, args, prepare_training("cpu", "fp32", 42), loss_fn)
+
+
+def test_training_without_wandb_project_never_imports_wandb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "wandb", None)  # any import would raise
+    assert _train_two_steps(tmp_path, _wandb_training_args())[0] == 2
+
+
+def test_training_logs_loss_and_lr_to_wandb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"files": {}}', encoding="utf-8")
+    runs = []
+
+    class Run:
+        def __init__(self, **kwargs):
+            self.init = kwargs
+            self.logs = []
+            self.summary = {}
+            self.finished = False
+            runs.append(self)
+
+        def log(self, values, *, step):
+            self.logs.append((step, values))
+
+        def finish(self):
+            self.finished = True
+
+    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=Run))
+    args = _wandb_training_args(
+        data_manifest=manifest, wandb_project="proj", wandb_group="exp", wandb_name="run"
+    )
+    steps, final = _train_two_steps(tmp_path, args)
+    (run,) = runs
+    assert run.init["project"] == "proj" and run.init["group"] == "exp"
+    assert run.init["name"] == "run" and run.init["job_type"] == "train"
+    assert run.init["config"]["data_manifest_sha256"] == _sha(manifest)
+    assert run.init["config"]["lr"] == 0.001
+    step_logs = [(step, v) for step, v in run.logs if "train/loss" in v]
+    assert [step for step, _ in step_logs] == [1, 2]
+    assert sorted(v["train/loss"] for _, v in step_logs) == [1.0, 2.0]
+    assert all(v["train/lr"] >= 0 for _, v in step_logs)
+    assert run.summary == {"optimizer_steps": steps, "final_loss": final}
+    assert run.finished
+
+
+def test_cpu_training_stages(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    from scripts import distill_student
+    from scripts import distill_student, train_teacher
     from scripts.train_student_contrastive import main as student_main  # type: ignore[import-not-found]
     from scripts.train_teacher import main as teacher_main
     from src.bangla_embeddings.student import export_student_hf_tokenizer
@@ -469,8 +732,33 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
             ],
         )
         anchor = tmp_path / "anchor.jsonl"
+        expected_anchors = [
+            "query: Explicit question anchor",
+            "passage: Explicit passage anchor",
+            "query: Legacy query anchor",
+            "passage: Generic anchor",
+        ]
+        seen_anchors = []
+        original_encode = train_teacher.encode_texts
+
+        def record_anchors(model, tokenizer, texts, **kwargs):
+            seen_anchors.extend(text for text in texts if text.endswith(" anchor"))
+            return original_encode(model, tokenizer, texts, **kwargs)
+
+        monkeypatch.setattr(train_teacher, "encode_texts", record_anchors)
         _write_jsonl(
-            anchor, [{"id": "a1", "source": "synthetic", "text": "English anchor sentence"}]
+            anchor,
+            [
+                {"id": "a1", "text": "Explicit question anchor", "role": "query"},
+                {
+                    "id": "a2",
+                    "text": "Explicit passage anchor",
+                    "role": "passage",
+                    "source": "wands_train",
+                },
+                {"id": "a3", "text": "Legacy query anchor", "source": "wands_train"},
+                {"id": "a4", "text": "Generic anchor"},
+            ],
         )
         common = [
             "--device",
@@ -505,29 +793,14 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
                 *common,
             ]
         )
+        assert seen_anchors == expected_anchors + expected_anchors[:3]
+        seen_anchors.clear()
         teacher_manifest = _assert_finite_manifest(teacher_out, "teacher")
         inputs = teacher_manifest["inputs"]
         assert inputs["train_data"]["records"] == 3
-        assert inputs["english_anchor"]["records"] == 1
+        assert inputs["english_anchor"]["records"] == 4
         assert inputs["train_data"]["sha256"] == _sha(contrast)
         assert inputs["english_anchor"]["sha256"] == _sha(anchor)
-        no_projection = tmp_path / "no-projection"
-        with pytest.raises(SystemExit) as error:
-            distill_student.main(
-                [
-                    "--output-dir",
-                    str(no_projection),
-                    "--distill-data",
-                    str(text),
-                    "--teacher",
-                    str(teacher_out),
-                    "--preset",
-                    "tiny",
-                    *common,
-                ]
-            )
-        assert error.value.code == 2
-        assert not no_projection.exists() or not any(no_projection.iterdir())
         student_out = tmp_path / "distilled"
         distill_student.main(
             [
@@ -541,17 +814,56 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
                 str(teacher_out),
                 "--preset",
                 "tiny",
-                "--teacher-dim-proj",
                 *common,
             ]
         )
         distill_manifest = _assert_finite_manifest(student_out, "distill")
         assert distill_manifest["inputs"]["parallel_data"]["sha256"] == _sha(parallel)
-        projection = distill_manifest["teacher_dim_projection"]
-        assert (projection["student_dim"], projection["teacher_dim"]) == (384, 32)
-        assert projection["type"] == "frozen_orthogonal"
-        assert projection["file"] == "teacher_projection.pt"
-        assert projection["sha256"] == _sha(student_out / projection["file"])
+        projection = distill_manifest["teacher_projection"]
+        assert (projection["teacher_dim"], projection["student_dim"]) == (32, 384)
+        assert projection["init"] == "pca_procrustes"
+        projection_file = student_out / distill_student.PROJECTION_FILE
+        resumed = tmp_path / "distilled-s2"
+        distill_student.main(
+            [
+                "--output-dir",
+                str(resumed),
+                "--distill-data",
+                str(text),
+                "--teacher",
+                str(teacher_out),
+                "--preset",
+                "tiny",
+                "--resume-from",
+                str(student_out),
+                *common,
+            ]
+        )
+        resumed_projection = _assert_finite_manifest(resumed, "distill")["teacher_projection"]
+        assert resumed_projection["init"] == "parent"
+        assert resumed_projection["sha256"] == _sha(projection_file)
+        assert (resumed / distill_student.PROJECTION_FILE).read_bytes() == (
+            projection_file.read_bytes()
+        )
+        with pytest.raises(SystemExit) as mismatch_exc:
+            distill_student.main(
+                [
+                    "--output-dir",
+                    str(tmp_path / "distilled-bad-proj"),
+                    "--distill-data",
+                    str(text),
+                    "--teacher",
+                    str(teacher_out),
+                    "--teacher",
+                    str(teacher_out),
+                    "--preset",
+                    "tiny",
+                    "--resume-from",
+                    str(student_out),
+                    *common,
+                ]
+            )
+        assert mismatch_exc.value.code == 2
         weight_before = (
             transformers.RobertaModel.from_pretrained(student_out, add_pooling_layer=False)
             .embeddings.word_embeddings.weight.detach()
@@ -573,13 +885,19 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
                 str(teacher_out),
                 "--margin-mse-weight",
                 "0.25",
+                "--prefix-mode",
+                "e5",
                 *common,
             ]
         )
+        assert seen_anchors == expected_anchors + expected_anchors[:3]
         final_manifest = _assert_finite_manifest(final_out, "student_contrastive")
         assert final_manifest["inputs"]["english_anchor"]["sha256"] == _sha(anchor)
+        assert final_manifest["inputs"]["student"]["files"]["model.safetensors"] == _sha(
+            student_out / "model.safetensors"
+        )
         assert "teacher" in final_manifest["models"]
-        assert capsys.readouterr().out.count("step 1/1") == 3
+        assert capsys.readouterr().out.count("step 1/1") == 4
         assert not torch.equal(
             weight_before,
             transformers.RobertaModel.from_pretrained(
@@ -613,117 +931,156 @@ def test_cpu_training_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         torch.set_num_threads(old_threads)
 
 
-def test_distill_balance_sources_and_contrastive_e5_prefixes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_distill_balances_shared_sources_across_monolingual_and_parallel(tmp_path: Path) -> None:
+    from scripts.distill_student import ConcatData
+    from scripts.train_teacher import balanced_source_order, open_jsonl
+
+    mono_path = tmp_path / "mono.jsonl"
+    para_path = tmp_path / "parallel.jsonl"
+    _write_jsonl(
+        mono_path,
+        [
+            {"id": "m1", "text": "alpha", "source": "s1"},
+            {"id": "m2", "text": "beta", "source": "s2"},
+        ],
+    )
+    _write_jsonl(
+        para_path,
+        [
+            {"id": "p1", "source_text": "a", "target_text": "b", "source": "s3"},
+            {"id": "p2", "source_text": "c", "target_text": "d", "source": "s1"},
+        ],
+    )
+    with (
+        open_jsonl(mono_path, schema="text") as mono,
+        open_jsonl(para_path, schema="parallel") as parallel,
+    ):
+        concat = ConcatData(mono, parallel)
+        indexes = balanced_source_order(concat.row_sources, random.Random(42), 6)
+        assert Counter(row["source"] for row in concat.get(indexes)) == {"s1": 2, "s2": 2, "s3": 2}
+
+
+@pytest.mark.parametrize("role", [None, "document"])
+def test_anchor_role_rejects_invalid_explicit_values(tmp_path: Path, role: str | None) -> None:
+    from scripts.train_teacher import open_jsonl
+
+    path = tmp_path / "anchor.jsonl"
+    _write_jsonl(path, [{"id": "a", "text": "anchor", "role": role}])
+    with pytest.raises(ValueError, match="role must be query or passage"):
+        open_jsonl(path, schema="anchor")
+
+
+def test_contrastive_ignores_duplicate_and_alternate_positives(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     torch = pytest.importorskip("torch")
-    import transformers
+    from scripts import train_teacher
 
-    from scripts import distill_student, train_student_contrastive
-    from scripts.train_teacher import E5_PREFIXES, open_jsonl
+    def encode(model, tokenizer, texts, **kwargs):
+        return torch.tensor([[1.0, 0.0]] * len(texts), requires_grad=True)
 
-    assert torch and transformers
-    mono_path = tmp_path / "mono.jsonl"
-    mono_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"id": "m1", "text": "alpha", "source": "s1"}),
-                json.dumps({"id": "m2", "text": "beta", "source": "s2"}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
+    monkeypatch.setattr(train_teacher, "encode_texts", encode)
+    rows = [
+        {"query": "a", "positive": "x", "negatives": ["z", "n"]},
+        {"query": "a", "positive": "y", "negatives": []},
+        {"query": "b", "positive": "y", "negatives": []},
+        {"query": "c", "positive": "z", "negatives": []},
+    ]
+    kwargs = {"device": "cpu", "max_length": 16, "temperature": 0.5, "max_negatives": 2}
+    loss = train_teacher.contrastive_batch_loss(None, None, rows, **kwargs)
+    assert loss.item() == pytest.approx((2 * math.log(3) + math.log(4) + math.log(5)) / 4)
+    ordinary_loss = train_teacher.contrastive_batch_loss(None, None, [rows[1], rows[3]], **kwargs)
+    assert ordinary_loss.item() == pytest.approx(math.log(2))
+
+
+def test_distill_resume_verifies_and_preserves_checkpoint_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts import distill_student
+    from src.bangla_embeddings.student import STUDENT_PRESETS, StudentConfig, build_student_encoder
+
+    monkeypatch.setitem(STUDENT_PRESETS, "tiny", StudentConfig(1, 16, 4))
+    parent = tmp_path / "parent"
+    tokenizer_manifest = _export(parent)
+    build_student_encoder("tiny").save_pretrained(parent)
+    weights = parent / "model.safetensors"
+    expected_weight_digest = _sha(weights)
+    model_config = parent / "config.json"
+    valid_model_config = model_config.read_text()
+    invalid_config = json.loads(valid_model_config)
+    invalid_config["max_position_embeddings"] = 128
+    model_config.write_text(json.dumps(invalid_config))
+    data_path = tmp_path / "mono.jsonl"
+    _write_jsonl(data_path, [{"id": "m", "text": "hello world", "source": "test"}])
+    output = tmp_path / "resumed"
+    args = [
+        "--resume-from",
+        str(parent),
+        "--teacher",
+        str(parent),
+        "--distill-data",
+        str(data_path),
+        "--output-dir",
+        str(output),
+        "--device",
+        "cpu",
+        "--preset",
+        "tiny",
+        "--max-steps",
+        "1",
+        "--max-length",
+        "16",
+    ]
+    with pytest.raises(SystemExit) as mismatch:
+        distill_student.main(args)
+    assert mismatch.value.code == 2
+    assert "inconsistent with preset tiny" in capsys.readouterr().err
+    assert not output.exists()
+    model_config.write_text(valid_model_config)
+
+    tokenizer_config = parent / "tokenizer_config.json"
+    cfg = json.loads(tokenizer_config.read_text())
+    cfg["model_max_length"] = 7
+    tokenizer_config.write_text(json.dumps(cfg))
+    with pytest.raises(SystemExit) as mismatch:
+        distill_student.main(args)
+    assert mismatch.value.code == 2
+    assert "tokenizer_config.json: SHA-256 mismatch" in capsys.readouterr().err
+    assert not output.exists()
+    tokenizer_manifest["export_sha256"]["tokenizer_config.json"] = _sha(tokenizer_config)
+    (parent / "tokenizer_manifest.json").write_text(json.dumps(tokenizer_manifest))
+
+    seen_student_lengths = []
+    real_encode = distill_student.encode_texts
+    real_run = distill_student.run_training
+
+    def record_tokenizer(model, tokenizer, texts, **kwargs):
+        if model.training:
+            seen_student_lengths.append(tokenizer.model_max_length)
+        return real_encode(model, tokenizer, texts, **kwargs)
+
+    def replace_parent_after_loading(*args, **kwargs):
+        weights.rename(tmp_path / "initial.safetensors")
+        weights.write_bytes(b"replaced after loading")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(distill_student, "encode_texts", record_tokenizer)
+    monkeypatch.setattr(distill_student, "run_training", replace_parent_after_loading)
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        distill_student.main(args)
+    finally:
+        torch.set_num_threads(old_threads)
+    assert seen_student_lengths == [7]
+    manifest = _assert_finite_manifest(output, "distill")
+    assert manifest["models"]["student"]["resume_from"]["files"]["model.safetensors"] == (
+        expected_weight_digest
     )
-    para_path = tmp_path / "para.jsonl"
-    para_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"id": "p1", "source_text": "a", "target_text": "b", "source": "s1"}),
-                json.dumps({"id": "p2", "source_text": "c", "target_text": "d", "source": "s3"}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    mono = open_jsonl(mono_path, schema="text")
-    para = open_jsonl(para_path, schema="parallel")
-    concat = distill_student.ConcatData(mono, para)
-    assert concat.row_sources == [0, 1, 2, 3]
-    assert len(set(concat.row_sources)) == 4
-    mono.handle.close()
-    para.handle.close()
-
-    # Verify --prefix-mode e5 forwards E5_PREFIXES to loss and retention.
-    student_dir = tmp_path / "student"
-    student_dir.mkdir()
-    from src.bangla_embeddings.student import build_student_encoder, export_student_hf_tokenizer
-
-    export_student_hf_tokenizer(student_dir, add_mask_token=True)
-    build_student_encoder("tiny").save_pretrained(student_dir)
-    contrast_path = tmp_path / "contrast.jsonl"
-    contrast_path.write_text(
-        json.dumps(
-            {
-                "id": "c1",
-                "query": "hello",
-                "positive": "world",
-                "negatives": ["other"],
-                "source": "s1",
-                "lang": "en",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    anchor_path = tmp_path / "anchor.jsonl"
-    anchor_path.write_text(json.dumps({"id": "a1", "text": "anchor text"}) + "\n", encoding="utf-8")
-
-    seen: dict[str, Any] = {}
-
-    def fake_anchor(model, tokenizer, anchors, args, runtime, *, prefix):
-        seen["anchor_prefix"] = prefix
-        return lambda batch_rows: torch.tensor(0.0)
-
-    def fake_run(model, data, args, runtime, loss_fn, *, balance_sources=False):
-        loss_fn(data.get([0]), [0])
-        return 1, 0.0
-
-    def fake_loss(*args, **kwargs):
-        seen["loss_prefixes"] = kwargs.get("prefixes")
-        return torch.tensor(0.0, requires_grad=True)
-
-    monkeypatch.setattr(train_student_contrastive, "make_anchor_retention", fake_anchor)
-    monkeypatch.setattr(train_student_contrastive, "run_training", fake_run)
-    monkeypatch.setattr(train_student_contrastive, "contrastive_batch_loss", fake_loss)
-    out_dir = tmp_path / "out"
-    train_student_contrastive.main(
-        [
-            "--output-dir",
-            str(out_dir),
-            "--train-data",
-            str(contrast_path),
-            "--student",
-            str(student_dir),
-            "--english-anchor",
-            str(anchor_path),
-            "--prefix-mode",
-            "e5",
-            "--epochs",
-            "2",
-            "--max-steps",
-            "1",
-            "--warmup-steps",
-            "0",
-            "--batch-size",
-            "1",
-            "--grad-accum-steps",
-            "1",
-        ]
-    )
-    assert seen["anchor_prefix"] == E5_PREFIXES[1]
-    assert seen["loss_prefixes"] == E5_PREFIXES
-    manifest = json.loads((out_dir / "training_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["hyperparameters"]["prefix_mode"] == "e5"
+    for name in ("tokenizer.json", "tokenizer_config.json", "tokenizer_manifest.json"):
+        assert (output / name).read_bytes() == (parent / name).read_bytes()
 
 
 def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
@@ -874,4 +1231,6 @@ def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
         (resumed_dir / "training_manifest.json").read_text(encoding="utf-8")
     )
     assert math.isfinite(resumed_manifest["final_loss"])
-    assert resumed_manifest["models"]["student"]["resume_from"] == str(out_dir.resolve())
+    resume_info = resumed_manifest["models"]["student"]["resume_from"]
+    assert resume_info["path"] == str(out_dir.resolve())
+    assert "model.safetensors" in resume_info["files"]

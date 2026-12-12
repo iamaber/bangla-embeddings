@@ -11,21 +11,27 @@ ignored/external checkpoint storage; limited VRAM: batch size 2, accumulation 8.
 from __future__ import annotations
 
 import argparse
+import array
 import hashlib
 import math
+import random
 import sys
 from pathlib import Path
+from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from scripts.eval_retrieval import POOLING_CHOICES  # noqa: E402
 from scripts.train_teacher import (  # noqa: E402
     E5_PREFIXES,
+    JsonlData,
     _manifest,
     add_training_args,
     encode_texts,
     hyperparameters,
     load_hf,
+    load_student_checkpoint,
     open_jsonl,
     prepare_training,
     run_training,
@@ -34,6 +40,7 @@ from scripts.train_teacher import (  # noqa: E402
 )
 
 PREFIX_MODES = ("e5_mixed", "passage", "none")
+PROJECTION_FILE = "teacher_projection.safetensors"
 
 
 def assign_prefixes(indexes, mode: str) -> list[str]:
@@ -46,20 +53,15 @@ def assign_prefixes(indexes, mode: str) -> list[str]:
 
 
 class ConcatData:
-    """Indexed view over monolingual rows followed by parallel rows."""
+    """Indexed view over monolingual rows followed by parallel rows, unified by source name."""
 
-    def __init__(self, *parts):
+    def __init__(self, *parts: JsonlData):
         self.parts = parts
-        self.row_sources: list[int] = []
-        offset = 0
+        self.row_sources = array.array("I")
+        name_to_code: dict[str, int] = {}
         for part in parts:
-            part_sources = getattr(part, "row_sources", None)
-            if part_sources:
-                self.row_sources.extend(offset + code for code in part_sources)
-                offset += max(part_sources) + 1
-            else:
-                self.row_sources.extend([offset] * len(part))
-                offset += 1
+            codes = [name_to_code.setdefault(name, len(name_to_code)) for name in part.source_names]
+            self.row_sources.extend(codes[code] for code in part.row_sources)
 
     def __len__(self):
         return sum(len(part) for part in self.parts)
@@ -75,11 +77,34 @@ class ConcatData:
         return rows
 
 
+class Teacher(NamedTuple):
+    model: Any
+    tokenizer: Any
+    pooling: str
+    weight: float
+
+
+def encode_teachers(teachers, texts, *, device, max_length):
+    """Concatenate ``sqrt(weight)``-scaled teacher embeddings (weights sum to 1).
+
+    The result is unit-norm and its cosines are the weight-averaged teacher cosines.
+    """
+    import torch
+
+    parts = [
+        math.sqrt(t.weight)
+        * encode_texts(
+            t.model, t.tokenizer, texts, device=device, max_length=max_length, pooling=t.pooling
+        ).float()
+        for t in teachers
+    ]
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+
+
 def distillation_batch_loss(
     student,
     student_tok,
-    teacher,
-    teacher_tok,
+    teachers,
     rows,
     indexes,
     *,
@@ -91,12 +116,14 @@ def distillation_batch_loss(
     cos_weight,
     sim_weight,
 ):
-    """Align student targets and parallel sources with the teacher's target embeddings.
+    """Align student targets and parallel sources with the teachers' target embeddings.
 
     Each row's prefix (from its global index) is shared by the teacher target and the
     student target and source. Only targets (``text`` or ``target_text``) reach the
-    teacher. Direct terms compare with projected teacher targets; ``sim_weight`` scales a
-    relational term on the original, unprojected teacher embeddings.
+    teachers. When the (concatenated) teacher width differs, the fixed ``projection``
+    (teacher_dim x student_dim) maps teacher embeddings into the student's own space for
+    the direct terms; ``sim_weight`` scales a relational term between the student's
+    embeddings and the teachers'.
     """
     import torch
 
@@ -110,24 +137,75 @@ def distillation_batch_loss(
     parallel = [i for i, r in enumerate(rows) if "source_text" in r]
     sources = [prefixes[i] + rows[i]["source_text"] for i in parallel]
     with torch.no_grad():
-        teacher_emb = encode_texts(
-            teacher, teacher_tok, targets, device=device, max_length=max_length
-        ).float()
+        teacher_emb = encode_teachers(teachers, targets, device=device, max_length=max_length)
     if parallel:
         teacher_emb = torch.cat((teacher_emb, teacher_emb[parallel]))
-    projected = teacher_emb
+    target = teacher_emb
     if projection is not None:
         with torch.autocast(device_type=teacher_emb.device.type, enabled=False):
-            projected = torch.nn.functional.normalize(
-                torch.nn.functional.linear(teacher_emb, projection.float()), dim=-1
-            )
+            target = torch.nn.functional.normalize(teacher_emb @ projection, dim=-1)
     pred = encode_texts(
         student, student_tok, targets + sources, device=device, max_length=max_length
     )
-    loss = distillation_loss(pred, projected, mse_weight=mse_weight, cos_weight=cos_weight)
+    loss = distillation_loss(pred, target, mse_weight=mse_weight, cos_weight=cos_weight)
     if sim_weight and len(pred) > 1:
         loss = loss + sim_weight * relational_distillation_loss(pred, teacher_emb)
     return loss
+
+
+def aligned_projection(teacher_emb, student_emb):
+    """Isometric map from teacher space onto the student's current embedding axes.
+
+    Keeps the teacher's top principal directions (as many as the smaller width), then
+    applies the orthogonal Procrustes rotation that best matches ``student_emb``. The
+    result is semi-orthogonal, so projected teacher embeddings keep the teacher's cosine
+    geometry (up to the discarded low-energy directions) while starting as close as
+    possible to the student. Returns the projection and the retained energy fraction.
+    """
+    import torch
+
+    teacher_emb, student_emb = teacher_emb.double(), student_emb.double()
+    width = min(teacher_emb.shape[1], student_emb.shape[1])
+    basis = torch.linalg.svd(teacher_emb, full_matrices=True).Vh[:width].T
+    reduced = teacher_emb @ basis
+    u, _, vh = torch.linalg.svd(reduced.T @ student_emb, full_matrices=False)
+    energy = reduced.square().sum() / teacher_emb.square().sum()
+    return (basis @ u @ vh).float(), float(energy)
+
+
+def fit_teacher_projection(student, student_tok, teachers, data, *, device, args):
+    """Fit ``aligned_projection`` on a seeded sample of training rows, encoded as in training."""
+    import torch
+
+    count = min(args.projection_fit_rows, len(data))
+    indexes = sorted(random.Random(args.seed).sample(range(len(data)), count))
+    rows = data.get(indexes)
+    texts = [
+        p + (r["text"] if "text" in r else r["target_text"])
+        for p, r in zip(assign_prefixes(indexes, args.prefix_mode), rows, strict=True)
+    ]
+    student.eval()
+    pairs = []
+    with torch.no_grad():
+        for start in range(0, len(texts), args.batch_size):
+            batch = texts[start : start + args.batch_size]
+            pairs.append(
+                (
+                    encode_texts(
+                        student, student_tok, batch, device=device, max_length=args.max_length
+                    ),
+                    encode_teachers(teachers, batch, device=device, max_length=args.max_length),
+                )
+            )
+    student_emb = torch.cat([s for s, _ in pairs]).float().cpu()
+    teacher_emb = torch.cat([t for _, t in pairs]).float().cpu()
+    projection, energy = aligned_projection(teacher_emb, student_emb)
+    start_cos = torch.nn.functional.cosine_similarity(teacher_emb @ projection, student_emb)
+    return projection, {
+        "fit_rows": count,
+        "retained_energy": round(energy, 6),
+        "start_cosine": round(float(start_cos.mean()), 6),
+    }
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -139,8 +217,25 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="optional JSONL of {id, source_text, target_text, source}; target is Bengali",
     )
-    parser.add_argument("--teacher", required=True)
-    parser.add_argument("--teacher-revision")
+    parser.add_argument(
+        "--teacher",
+        action="append",
+        required=True,
+        help="teacher HF model ID or directory; repeat for a weighted ensemble",
+    )
+    parser.add_argument("--teacher-revision", action="append", help="one per --teacher when given")
+    parser.add_argument(
+        "--teacher-pooling",
+        action="append",
+        choices=POOLING_CHOICES,
+        help="one per --teacher (default mean): mean (E5) or cls (e.g. BAAI/bge-m3)",
+    )
+    parser.add_argument(
+        "--teacher-weight",
+        action="append",
+        type=float,
+        help="one per --teacher (default equal): share of the target cosine, normalized to 1",
+    )
     parser.add_argument(
         "--init-from",
         help="optional pretrained HF model ID or directory for vocab transplant + layer init",
@@ -152,15 +247,20 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="optional existing student checkpoint directory to resume distillation from",
     )
-    parser.add_argument("--preset", choices=("tiny", "small", "compact"), default="compact")
-    parser.add_argument("--teacher-dim-proj", action="store_true")
+    parser.add_argument("--preset", choices=("tiny", "small", "compact", "base"), default="compact")
+    parser.add_argument(
+        "--projection-fit-rows",
+        type=int,
+        default=4096,
+        help="seeded training rows used to fit the teacher projection when widths differ",
+    )
     parser.add_argument("--mse-weight", type=float, default=1.0)
     parser.add_argument("--cos-weight", type=float, default=0.5)
     parser.add_argument(
         "--sim-weight",
         type=float,
         default=1.0,
-        help="relational loss weight on the original (unprojected) teacher geometry",
+        help="relational loss weight between student and teacher embeddings",
     )
     parser.add_argument(
         "--prefix-mode",
@@ -181,9 +281,23 @@ def main(argv: list[str] | None = None) -> None:
         not math.isfinite(x) or x < 0 for x in (args.mse_weight, args.cos_weight, args.sim_weight)
     ):
         parser.error("loss weights must be finite and nonnegative")
+    count = len(args.teacher)
+    for name, default in (("teacher_revision", None), ("teacher_pooling", "mean")):
+        values = getattr(args, name)
+        if values is None:
+            setattr(args, name, [default] * count)
+        elif len(values) != count:
+            parser.error(f"--{name.replace('_', '-')} must be given once per --teacher")
+    if args.teacher_weight is None:
+        args.teacher_weight = [1.0] * count
+    elif len(args.teacher_weight) != count:
+        parser.error("--teacher-weight must be given once per --teacher")
+    if any(not math.isfinite(w) or w <= 0 for w in args.teacher_weight):
+        parser.error("teacher weights must be finite and positive")
+    args.teacher_weight = [w / sum(args.teacher_weight) for w in args.teacher_weight]
     try:
         import torch
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoTokenizer
 
         from src.bangla_embeddings.student import (
             STUDENT_PRESETS,
@@ -197,61 +311,38 @@ def main(argv: list[str] | None = None) -> None:
         ) from exc
     runtime = prepare_training(args.device, args.precision, args.seed)
     device = runtime[0]
-    teacher, teacher_tok, teacher_info = load_hf(args.teacher, args.teacher_revision, device=device)
-    width = teacher.config.hidden_size
+    parent = None
+    if args.resume_from is not None:
+        parent = load_student_checkpoint(args.resume_from, parser, expected_preset=args.preset)
+    teacher_infos = []
+    teachers = []
+    for model_id, revision, pooling, weight in zip(
+        args.teacher, args.teacher_revision, args.teacher_pooling, args.teacher_weight, strict=True
+    ):
+        model, tokenizer, info = load_hf(model_id, revision, device=device)
+        model.requires_grad_(False)
+        model.eval()
+        teachers.append(Teacher(model, tokenizer, pooling, weight))
+        teacher_infos.append(info)
+    width = sum(t.model.config.hidden_size for t in teachers)
     student_width = STUDENT_PRESETS[args.preset].hidden_size
     projection = None
     projection_info = None
-    weight = None
-    if width != student_width and not args.teacher_dim_proj:
-        parser.error(
-            f"teacher dimension {width} differs from student dimension "
-            f"{student_width}; pass --teacher-dim-proj"
-        )
-    if width != student_width:
-        gen = torch.Generator(device="cpu").manual_seed(args.seed)
-        hi = max(width, student_width)
-        lo = min(width, student_width)
-        q, _ = torch.linalg.qr(
-            torch.randn((hi, lo), generator=gen, dtype=torch.float32), mode="reduced"
-        )
-        weight = q if student_width > width else q.T
-        projection = weight.to(device)
     mono = open_jsonl(args.distill_data, schema="text")
     parallel = (
         None if args.parallel_data is None else open_jsonl(args.parallel_data, schema="parallel")
     )
     data = mono if parallel is None else ConcatData(mono, parallel)
     data_manifest = _manifest(args)
-    if weight is not None:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        proj_path = args.output_dir / "teacher_projection.pt"
-        torch.save(weight, proj_path)
-        projection_info = {
-            "type": "frozen_orthogonal",
-            "teacher_dim": width,
-            "student_dim": student_width,
-            "seed": args.seed,
-            "file": proj_path.name,
-            "sha256": hashlib.sha256(proj_path.read_bytes()).hexdigest(),
-        }
-    tokenizer_manifest = export_student_hf_tokenizer(args.output_dir, add_mask_token=True)
-    student_tok = AutoTokenizer.from_pretrained(args.output_dir)
-    if args.resume_from is not None:
-        resume_dir = args.resume_from.expanduser().resolve()
-        student = AutoModel.from_pretrained(resume_dir, add_pooling_layer=False)
-        if getattr(student.config, "student_preset", None) != args.preset:
-            parser.error(
-                f"resume checkpoint preset {getattr(student.config, 'student_preset', None)!r} "
-                f"does not match --preset {args.preset!r}"
-            )
-        student = student.to(device=device, dtype=torch.float32)
-        init_manifest = None
-        resume_manifest = str(resume_dir)
+    init_manifest = None
+    if parent is not None:
+        student = parent.model
+        student_tok = parent.tokenizer
+        tokenizer_manifest = parent.tokenizer_manifest
     else:
-        student = build_student_encoder(args.preset).to(device=device, dtype=torch.float32)
-        init_manifest = None
-        resume_manifest = None
+        tokenizer_manifest = export_student_hf_tokenizer(args.output_dir, add_mask_token=True)
+        student_tok = AutoTokenizer.from_pretrained(args.output_dir)
+        student = build_student_encoder(args.preset)
         if args.init_from:
             init_model, init_tok, init_info = load_hf(
                 args.init_from, args.init_from_revision, device="cpu"
@@ -260,18 +351,36 @@ def main(argv: list[str] | None = None) -> None:
                 student, student_tok, init_model, init_tok
             )
             del init_model, init_tok
-            student = student.to(device=device, dtype=torch.float32)
             init_manifest = init_info | transplant_info
-    for p in teacher.parameters():
-        p.requires_grad_(False)
-    teacher.eval()
+    if len(teachers) > 1 or width != student_width:
+        from safetensors.torch import load_file
+
+        parent_projection = None if parent is None else parent.directory / PROJECTION_FILE
+        if parent_projection is not None and parent_projection.is_file():
+            projection = load_file(parent_projection)["projection"]
+            if tuple(projection.shape) != (width, student_width):
+                parser.error(
+                    f"{PROJECTION_FILE} has shape {tuple(projection.shape)}, "
+                    f"expected {(width, student_width)}"
+                )
+            projection_info = {
+                "init": "parent",
+                "sha256": hashlib.sha256(parent_projection.read_bytes()).hexdigest(),
+            }
+        else:
+            student.to(device=device, dtype=torch.float32)
+            projection, projection_info = fit_teacher_projection(
+                student, student_tok, teachers, data, device=device, args=args
+            )
+            projection_info["init"] = "pca_procrustes"
+        projection_info |= {"teacher_dim": width, "student_dim": student_width}
+        projection = projection.to(device)
 
     def loss_fn(rows, indexes):
         return distillation_batch_loss(
             student,
             student_tok,
-            teacher,
-            teacher_tok,
+            teachers,
             rows,
             indexes,
             device=device,
@@ -291,17 +400,23 @@ def main(argv: list[str] | None = None) -> None:
     student_manifest: dict[str, object] = {"preset": args.preset}
     if init_manifest is not None:
         student_manifest["init_from"] = init_manifest
-    if resume_manifest is not None:
-        student_manifest["resume_from"] = resume_manifest
+    if parent is not None:
+        student_manifest["resume_from"] = parent.provenance
     manifest = {
         "stage": "distill",
         "inputs": {
             "distill_data": mono.provenance,
             "parallel_data": None if parallel is None else parallel.provenance,
-            "teacher": teacher_info,
+            "teachers": teacher_infos,
             "data_manifest": data_manifest,
         },
-        "models": {"student": student_manifest, "teacher": teacher_info},
+        "models": {
+            "student": student_manifest,
+            "teachers": [
+                info | {"pooling": t.pooling, "weight": t.weight}
+                for info, t in zip(teacher_infos, teachers, strict=True)
+            ],
+        },
         "hyperparameters": hyperparameters(args),
         "runtime": {
             "device": str(device),
@@ -312,9 +427,17 @@ def main(argv: list[str] | None = None) -> None:
         "optimizer_steps": steps,
         "final_loss": final,
         "student_tokenizer": tokenizer_manifest,
-        "teacher_dim_projection": projection_info,
+        "teacher_projection": projection_info,
     }
-    save_checkpoint(student, student_tok, args.output_dir, manifest, save_tokenizer=False)
+    if projection is not None:
+        from safetensors.torch import save_file
+
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        save_file(
+            {"projection": projection.detach().cpu().contiguous()},
+            args.output_dir / PROJECTION_FILE,
+        )
+    save_checkpoint(student, args.output_dir, manifest, student_parent=parent)
     mono.handle.close()
     if parallel is not None:
         parallel.handle.close()

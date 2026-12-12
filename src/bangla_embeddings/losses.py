@@ -20,8 +20,9 @@ def info_nce_loss(
     pos_emb: Any,
     neg_emb: Any | None = None,
     temperature: float = 0.05,
+    false_negative_mask: Any | None = None,
 ) -> Any:
-    """Compute diagonal-label InfoNCE with optional shared/per-query negatives."""
+    """Compute diagonal-label InfoNCE, excluding masked off-diagonal positives."""
     import torch
     import torch.nn.functional as functional
 
@@ -47,6 +48,12 @@ def info_nce_loss(
         query = query_emb.float()
         positive = pos_emb.float()
         logits = query @ positive.T
+        if false_negative_mask is not None:
+            if false_negative_mask.shape != (batch_size, batch_size):
+                raise ValueError("false_negative_mask must have shape [B, B]")
+            mask = false_negative_mask.to(device=logits.device, dtype=torch.bool).clone()
+            mask.fill_diagonal_(False)
+            logits = logits.masked_fill(mask, -torch.inf)
         if neg_emb is not None:
             negative = neg_emb.float()
             if negative.ndim == 2:

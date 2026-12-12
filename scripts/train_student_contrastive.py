@@ -7,16 +7,13 @@ and ignored/external checkpoint storage; limited VRAM: batch size 2, accumulatio
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import shutil
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from scripts.common import sha256_file  # noqa: E402
 from scripts.train_teacher import (  # noqa: E402
     E5_PREFIXES,
     _manifest,
@@ -24,6 +21,7 @@ from scripts.train_teacher import (  # noqa: E402
     contrastive_batch_loss,
     hyperparameters,
     load_hf,
+    load_student_checkpoint,
     make_anchor_retention,
     open_jsonl,
     prepare_training,
@@ -48,7 +46,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--english-anchor",
         type=Path,
-        help="text JSONL kept close to the initial student's own (unprefixed) embeddings",
+        help="anchor JSONL kept close to initial student embeddings under --prefix-mode",
     )
     parser.add_argument("--english-retention-weight", type=float, default=0.15)
     parser.add_argument(
@@ -81,80 +79,23 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("positive --margin-mse-weight requires --teacher")
     try:
         import torch
-        from transformers import AutoModel, AutoTokenizer
-
-        from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME, VOCAB_SIZE
-        from src.bangla_embeddings.student import STUDENT_PRESETS
+        import transformers
     except ImportError as exc:
         raise SystemExit(
             "Install training dependencies with `uv sync --extra eval --extra dev`."
         ) from exc
-    directory = args.student.expanduser().resolve()
-    required = ("tokenizer.json", "tokenizer_config.json", "tokenizer_manifest.json")
-    for name in required:
-        if not (directory / name).is_file():
-            parser.error(f"missing {name}")
-    try:
-        manifest = json.loads((directory / "tokenizer_manifest.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        parser.error(f"tokenizer_manifest.json: cannot read valid JSON ({exc})")
-    if not isinstance(manifest, dict):
-        parser.error("tokenizer_manifest.json: expected a JSON object")
-    if (
-        manifest.get("model") != MODEL_NAME
-        or manifest.get("base_vocab_size") != VOCAB_SIZE
-        or manifest.get("vocab_size") != 27_776
-        or manifest.get("mask_token_id") != 27_760
-    ):
-        parser.error("tokenizer_manifest.json: incompatible pinned tokenizer metadata")
-    if manifest.get("source_sha256") != EXPECTED_SHA256:
-        parser.error("tokenizer_manifest.json: source digests do not match pinned artifacts")
-    for name in ("tokenizer.json", "tokenizer_config.json"):
-        if sha256_file(directory / name) != manifest.get("export_sha256", {}).get(name):
-            parser.error(f"{name}: SHA-256 mismatch")
-    model = AutoModel.from_pretrained(directory, add_pooling_layer=False)
-    cfg = model.config
-    preset = getattr(cfg, "student_preset", None)
-    if preset not in STUDENT_PRESETS:
-        parser.error("student config has missing or unknown student_preset")
-    expect = STUDENT_PRESETS[preset]
-    actual = (
-        cfg.model_type,
-        cfg.hidden_size,
-        cfg.num_hidden_layers,
-        cfg.num_attention_heads,
-        cfg.vocab_size,
-        cfg.pad_token_id,
-        cfg.bos_token_id,
-        cfg.eos_token_id,
-        cfg.mask_token_id,
-    )
-    wanted = (
-        "roberta",
-        expect.hidden_size,
-        expect.num_hidden_layers,
-        expect.num_attention_heads,
-        expect.vocab_size,
-        expect.pad_token_id,
-        expect.bos_token_id,
-        expect.eos_token_id,
-        expect.mask_token_id,
-    )
-    if actual != wanted:
-        parser.error(f"student config is inconsistent with preset {preset}")
-    tokenizer = AutoTokenizer.from_pretrained(directory)
-    tokenizer_manifest = manifest
+    parent = load_student_checkpoint(args.student, parser)
+    model, tokenizer = parent.model, parent.tokenizer
     runtime = prepare_training(args.device, args.precision, args.seed)
     model.to(device=runtime[0], dtype=torch.float32)
     prefixes = E5_PREFIXES if args.prefix_mode == "e5" else ("", "")
-    anchor_prefix = E5_PREFIXES[1] if args.prefix_mode == "e5" else ""
     data = open_jsonl(args.train_data, schema="contrastive")
     anchors = None
     retention = None
     if args.english_anchor is not None and args.english_retention_weight:
         anchors = open_jsonl(args.english_anchor, schema="anchor")
         retention = make_anchor_retention(
-            model, tokenizer, anchors, args, runtime, prefix=anchor_prefix
+            model, tokenizer, anchors, args, runtime, prefixes=prefixes
         )
     teacher = None
     teacher_info = None
@@ -188,13 +129,7 @@ def main(argv: list[str] | None = None) -> None:
     steps, final = run_training(
         model, data, args, runtime, loss_fn, balance_sources=args.balance_sources
     )
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    import transformers
-
-    provenance = {
-        "path": str(directory),
-        "files": {name: sha256_file(directory / name) for name in required},
-    }
+    provenance = parent.provenance
     training = {
         "stage": "student_contrastive",
         "inputs": {
@@ -204,10 +139,10 @@ def main(argv: list[str] | None = None) -> None:
             "data_manifest": data_manifest,
         },
         "models": {
-            "student": {"checkpoint": provenance, "preset": preset},
+            "student": {"checkpoint": provenance, "preset": parent.preset},
             "teacher": teacher_info,
         },
-        "hyperparameters": hyperparameters(args) | {"student": str(args.student)},
+        "hyperparameters": hyperparameters(args),
         "runtime": {
             "device": str(runtime[0]),
             "precision": runtime[1],
@@ -216,15 +151,9 @@ def main(argv: list[str] | None = None) -> None:
         },
         "optimizer_steps": steps,
         "final_loss": final,
-        "student_tokenizer": tokenizer_manifest,
+        "student_tokenizer": parent.tokenizer_manifest,
     }
-    save_checkpoint(model, tokenizer, args.output_dir, training, save_tokenizer=False)
-    for name in required:
-        shutil.copyfile(directory / name, args.output_dir / name)
-    # Manifest is written last after exact tokenizer files are preserved.
-    from scripts.common import write_manifest
-
-    write_manifest(args.output_dir / "training_manifest.json", training)
+    save_checkpoint(model, args.output_dir, training, student_parent=parent)
     data.handle.close()
     if anchors is not None:
         anchors.handle.close()

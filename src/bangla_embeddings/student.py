@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_BYTE_FALLBACK_TOKEN = re.compile(r"<0x([0-9A-F]{2})>")
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +34,7 @@ STUDENT_PRESETS: dict[str, StudentConfig] = {
     "tiny": StudentConfig(4, 384, 6),
     "small": StudentConfig(6, 512, 8),
     "compact": StudentConfig(6, 768, 12),
+    "base": StudentConfig(12, 768, 12),
 }
 
 
@@ -156,6 +162,32 @@ def mean_pool_and_normalize(hidden_states: Any, attention_mask: Any) -> Any:
     return pooled
 
 
+def _source_piece_encoder(source_tokenizer: Any) -> Callable[[str], list[int]]:
+    from tokenizers.pre_tokenizers import Metaspace, Sequence, WhitespaceSplit
+
+    backend = getattr(source_tokenizer, "backend_tokenizer", None)
+    pre_tokenizer = getattr(backend, "pre_tokenizer", None)
+    if isinstance(pre_tokenizer, Sequence):
+        components = list(pre_tokenizer)
+        if (
+            len(components) == 2
+            and isinstance(components[0], WhitespaceSplit)
+            and isinstance(components[1], Metaspace)
+        ):
+            pre_tokenizer = components[1]
+    if isinstance(pre_tokenizer, Metaspace):
+        # E5 drops literal spaces, then adds a dummy space to each word.
+        # For isolated vocab pieces, only spaces in the piece mark word starts.
+        backend = copy(backend)
+        backend.pre_tokenizer = Metaspace(
+            replacement=pre_tokenizer.replacement,
+            prepend_scheme="never",
+            split=pre_tokenizer.split,
+        )
+        return lambda piece: backend.encode(piece, add_special_tokens=False).ids
+    return lambda piece: source_tokenizer.encode(piece, add_special_tokens=False)
+
+
 def init_student_from_pretrained(
     student: Any,
     student_tokenizer: Any,
@@ -168,6 +200,12 @@ def init_student_from_pretrained(
     src_cfg = source_model.config
     dst_cfg = student.config
     if (
+        src_cfg.model_type not in {"roberta", "xlm-roberta"}
+        or src_cfg.is_decoder
+        or getattr(src_cfg, "position_embedding_type", "absolute") != "absolute"
+    ):
+        raise ValueError("source_model must be an absolute-position RoBERTa or XLM-RoBERTa encoder")
+    if (
         dst_cfg.hidden_size != src_cfg.hidden_size
         or dst_cfg.num_attention_heads != src_cfg.num_attention_heads
         or dst_cfg.intermediate_size != src_cfg.intermediate_size
@@ -176,21 +214,36 @@ def init_student_from_pretrained(
             "student and source_model must share hidden_size, heads, and intermediate_size"
         )
 
+    src_embeddings = source_model.embeddings
+    dst_embeddings = student.embeddings
+    src_pad, dst_pad = src_cfg.pad_token_id, dst_cfg.pad_token_id
+    for name, pad, tokenizer, embeddings in (
+        ("source", src_pad, source_tokenizer, src_embeddings),
+        ("student", dst_pad, student_tokenizer, dst_embeddings),
+    ):
+        if pad is None or not (
+            pad
+            == tokenizer.pad_token_id
+            == embeddings.word_embeddings.padding_idx
+            == embeddings.position_embeddings.padding_idx
+        ):
+            raise ValueError(f"{name} tokenizer and model must share the embedding padding ID")
+
+    encode_piece = _source_piece_encoder(source_tokenizer)
+
     dst_cfg.layer_norm_eps = src_cfg.layer_norm_eps
     for module in student.modules():
         if isinstance(module, torch.nn.LayerNorm):
             module.eps = src_cfg.layer_norm_eps
 
     with torch.no_grad():
-        student.embeddings.LayerNorm.load_state_dict(source_model.embeddings.LayerNorm.state_dict())
-        student.embeddings.token_type_embeddings.weight[0].copy_(
-            source_model.embeddings.token_type_embeddings.weight[0]
+        dst_embeddings.LayerNorm.load_state_dict(src_embeddings.LayerNorm.state_dict())
+        dst_embeddings.token_type_embeddings.weight[0].copy_(
+            src_embeddings.token_type_embeddings.weight[0]
         )
 
-        src_pos = source_model.embeddings.position_embeddings.weight.detach()
-        dst_pos = student.embeddings.position_embeddings.weight
-        src_pad = int(src_cfg.pad_token_id)
-        dst_pad = int(dst_cfg.pad_token_id)
+        src_pos = src_embeddings.position_embeddings.weight.detach()
+        dst_pos = dst_embeddings.position_embeddings.weight
         dst_pos[dst_pad].copy_(src_pos[src_pad])
         usable = min(dst_pos.shape[0] - (dst_pad + 1), src_pos.shape[0] - (src_pad + 1))
         if usable > 0:
@@ -198,14 +251,15 @@ def init_student_from_pretrained(
                 src_pos[src_pad + 1 : src_pad + 1 + usable]
             )
 
-        src_emb = source_model.embeddings.word_embeddings.weight.detach().float()
+        src_emb = src_embeddings.word_embeddings.weight.detach().float()
+        dst_emb = dst_embeddings.word_embeddings.weight
         src_mean = src_emb.mean(dim=0)
-        dst_emb = student.embeddings.word_embeddings.weight
-        dst_emb.copy_(src_mean.unsqueeze(0).expand_as(dst_emb))
+        regular_limit = min(dst_emb.shape[0], student_tokenizer.vocab_size, 27_760)
+        dst_emb[regular_limit:].copy_(src_mean)
 
         unk_id = student_tokenizer.unk_token_id if student_tokenizer.unk_token_id is not None else 1
         special_pairs = (
-            (dst_cfg.pad_token_id, source_tokenizer.pad_token_id),
+            (dst_pad, src_pad),
             (unk_id, source_tokenizer.unk_token_id),
             (dst_cfg.bos_token_id, source_tokenizer.bos_token_id),
             (dst_cfg.eos_token_id, source_tokenizer.eos_token_id),
@@ -213,33 +267,41 @@ def init_student_from_pretrained(
         )
         special_ids: set[int] = set()
         for dst_id, src_id in special_pairs:
-            if (
-                dst_id is not None
-                and src_id is not None
-                and 0 <= int(dst_id) < dst_emb.shape[0]
-                and 0 <= int(src_id) < src_emb.shape[0]
-            ):
-                dst_emb[int(dst_id)].copy_(src_emb[int(src_id)])
-                special_ids.add(int(dst_id))
+            if dst_id is None or not 0 <= dst_id < dst_emb.shape[0]:
+                continue
+            special_ids.add(dst_id)
+            weight = (
+                src_emb[src_id]
+                if src_id is not None and 0 <= src_id < src_emb.shape[0]
+                else src_mean
+            )
+            dst_emb[dst_id].copy_(weight)
 
-        regular_limit = min(int(dst_cfg.vocab_size), int(student_tokenizer.vocab_size), 27_760)
+        src_unk_id = source_tokenizer.unk_token_id
         matched_tokens = 0
         total_regular = 0
         for tid in range(regular_limit):
             if tid in special_ids:
                 continue
             total_regular += 1
-            piece = student_tokenizer.decode([tid], skip_special_tokens=False)
-            if not piece or all(ch == "\ufffd" for ch in piece):
-                continue
+            piece = student_tokenizer.convert_ids_to_tokens(tid)
+            if byte_token := _BYTE_FALLBACK_TOKEN.fullmatch(piece):
+                byte = int(byte_token[1], 16)
+                if byte >= 0x80:
+                    # A single non-ASCII byte has no UTF-8 text. Keep its initialized row.
+                    continue
+                piece = chr(byte)
             src_ids = [
                 idx
-                for idx in source_tokenizer.encode(piece, add_special_tokens=False)
-                if 0 <= idx < src_emb.shape[0]
+                for idx in encode_piece(piece)
+                if idx != src_unk_id and 0 <= idx < src_emb.shape[0]
             ]
             if src_ids:
-                dst_emb[tid].copy_(src_emb[src_ids].mean(dim=0))
                 matched_tokens += 1
+                weight = src_emb[src_ids[0]] if len(src_ids) == 1 else src_emb[src_ids].mean(dim=0)
+            else:
+                weight = src_mean
+            dst_emb[tid].copy_(weight)
 
         n_src = len(source_model.encoder.layer)
         n_dst = len(student.encoder.layer)
@@ -248,7 +310,9 @@ def init_student_from_pretrained(
         else:
             layer_indices = [round(i * (n_src - 1) / (n_dst - 1)) for i in range(n_dst)]
         for dst_i, src_i in enumerate(layer_indices):
-            student.encoder.layer[dst_i].load_state_dict(source_model.encoder.layer[src_i].state_dict())
+            student.encoder.layer[dst_i].load_state_dict(
+                source_model.encoder.layer[src_i].state_dict()
+            )
 
     return {
         "strategy": "mean_subtoken_vocab_transplant",

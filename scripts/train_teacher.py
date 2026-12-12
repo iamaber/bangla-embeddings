@@ -14,10 +14,13 @@ import hashlib
 import json
 import math
 import random
+import shutil
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +31,7 @@ from scripts.common import sha256_file, write_manifest  # noqa: E402
 
 E5_PREFIXES = ("query: ", "passage: ")
 PARALLEL_KEYS = frozenset(("id", "source_text", "target_text", "source"))
+STUDENT_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer_manifest.json")
 
 
 def add_training_args(
@@ -49,6 +53,11 @@ def add_training_args(
         "--max-steps", type=int, help="cap total optimizer updates (scheduler length included)"
     )
     parser.add_argument("--log-every", type=int, default=100, help="optimizer steps per log line")
+    parser.add_argument(
+        "--wandb-project", help="log loss/lr to this W&B project (off when omitted)"
+    )
+    parser.add_argument("--wandb-group", help="W&B group (experiment id)")
+    parser.add_argument("--wandb-name", help="W&B run name")
 
 
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -165,6 +174,8 @@ class JsonlData:
                         src = "anchor"
                     else:
                         raise ValueError(f"{self.path}:{line_no}: source must be a nonblank string")
+                if schema == "anchor" and "role" in obj and obj["role"] not in ("query", "passage"):
+                    raise ValueError(f"{self.path}:{line_no}: role must be query or passage")
                 if schema == "parallel" and set(obj) != PARALLEL_KEYS:
                     raise ValueError(
                         f"{self.path}:{line_no}: parallel records must have exactly "
@@ -197,6 +208,7 @@ class JsonlData:
         if not self.offsets:
             self.handle.close()
             raise ValueError(f"{self.path}: no data records")
+        self.source_names = tuple(source_codes)
         self.provenance = {
             "path": str(self.path),
             "sha256": self.digest.hexdigest(),
@@ -246,6 +258,175 @@ def hyperparameters(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def checkpoint_file_hashes(directory: Path) -> dict[str, str]:
+    """Return SHA-256 digests for config, tokenizer, and model weight files in a checkpoint."""
+    files = sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file()
+        and (
+            p.name in {"config.json", "training_manifest.json"}
+            or p.name.startswith(("tokenizer", "special_tokens_map", "vocab", "merges"))
+            or p.name in {"model.safetensors", "pytorch_model.bin"}
+            or (
+                (p.name.startswith("model-") and p.name.endswith(".safetensors"))
+                or p.name == "model.safetensors.index.json"
+            )
+            or (
+                (p.name.startswith("pytorch_model-") and p.name.endswith(".bin"))
+                or p.name == "pytorch_model.bin.index.json"
+            )
+        )
+    )
+    return {p.name: sha256_file(p) for p in files}
+
+
+def verify_pinned_student_tokenizer(
+    directory: Path, parser: argparse.ArgumentParser
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Verify exported student tokenizer files match pinned bn-bpe-28k digests."""
+    from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME, VOCAB_SIZE
+
+    for name in STUDENT_TOKENIZER_FILES:
+        if not (directory / name).is_file():
+            parser.error(f"missing {name}")
+    try:
+        raw = (directory / "tokenizer_manifest.json").read_bytes()
+        manifest = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parser.error(f"tokenizer_manifest.json: cannot read valid JSON ({exc})")
+    if not isinstance(manifest, dict):
+        parser.error("tokenizer_manifest.json: expected a JSON object")
+    if (
+        manifest.get("model") != MODEL_NAME
+        or manifest.get("base_vocab_size") != VOCAB_SIZE
+        or manifest.get("vocab_size") != 27_776
+        or manifest.get("mask_token_id") != 27_760
+    ):
+        parser.error("tokenizer_manifest.json: incompatible pinned tokenizer metadata")
+    if manifest.get("source_sha256") != EXPECTED_SHA256:
+        parser.error("tokenizer_manifest.json: source digests do not match pinned artifacts")
+    expected_hashes = manifest.get("export_sha256")
+    if not isinstance(expected_hashes, dict):
+        parser.error("tokenizer_manifest.json: expected export_sha256 digests")
+    files = {"tokenizer_manifest.json": hashlib.sha256(raw).hexdigest()}
+    for name in STUDENT_TOKENIZER_FILES[:2]:
+        files[name] = sha256_file(directory / name)
+        if files[name] != expected_hashes.get(name):
+            parser.error(f"{name}: SHA-256 mismatch")
+    return manifest, files
+
+
+@dataclass(frozen=True)
+class StudentCheckpoint:
+    directory: Path
+    model: Any
+    tokenizer: Any
+    preset: str
+    tokenizer_manifest: dict[str, Any]
+    files: dict[str, str]
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        return {"path": str(self.directory), "files": self.files}
+
+
+def _student_weight_files(
+    directory: Path, parser: argparse.ArgumentParser
+) -> tuple[bool, list[str]]:
+    for name, use_safetensors in (("model.safetensors", True), ("pytorch_model.bin", False)):
+        if (directory / name).is_file():
+            return use_safetensors, [name]
+        index = f"{name}.index.json"
+        if (directory / index).is_file():
+            try:
+                weight_map = json.loads((directory / index).read_bytes())["weight_map"]
+            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+                parser.error(f"{index}: invalid weight index ({exc})")
+            if (
+                not isinstance(weight_map, dict)
+                or not weight_map
+                or not all(
+                    isinstance(shard, str)
+                    and Path(shard).name == shard
+                    and (directory / shard).is_file()
+                    for shard in weight_map.values()
+                )
+            ):
+                parser.error(f"{index}: invalid or missing weight shards")
+            return use_safetensors, [index, *sorted(set(weight_map.values()))]
+    parser.error(f"no student checkpoint weights in {directory}")
+
+
+def load_student_checkpoint(
+    directory: Path, parser: argparse.ArgumentParser, *, expected_preset: str | None = None
+) -> StudentCheckpoint:
+    """Load and fingerprint the same student artifacts for both training stages."""
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+    from src.bangla_embeddings.student import STUDENT_PRESETS
+
+    directory = directory.expanduser().resolve()
+    manifest, files = verify_pinned_student_tokenizer(directory, parser)
+    if (directory / "adapter_config.json").exists():
+        parser.error("expected full student checkpoint weights, not an adapter")
+    if not (directory / "config.json").is_file():
+        parser.error("missing student config.json")
+    cfg = AutoConfig.from_pretrained(directory, local_files_only=True)
+    preset = getattr(cfg, "student_preset", None)
+    if not isinstance(preset, str) or preset not in STUDENT_PRESETS:
+        parser.error("student config has missing or unknown student_preset")
+    if expected_preset is not None and preset != expected_preset:
+        parser.error(
+            f"resume checkpoint preset {preset!r} does not match --preset {expected_preset!r}"
+        )
+    expect = STUDENT_PRESETS[preset]
+    fields = (
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "max_position_embeddings",
+        "vocab_size",
+        "pad_token_id",
+        "bos_token_id",
+        "eos_token_id",
+        "mask_token_id",
+    )
+    if (
+        cfg.model_type != "roberta"
+        or any(getattr(cfg, field, None) != getattr(expect, field) for field in fields)
+        or cfg.intermediate_size != 4 * expect.hidden_size
+        or cfg.type_vocab_size != 1
+    ):
+        parser.error(f"student config is inconsistent with preset {preset}")
+
+    # Only the verified export files may affect the tokenizer, not other checkpoint sidecars.
+    with TemporaryDirectory() as tokenizer_dir:
+        for name in STUDENT_TOKENIZER_FILES[:2]:
+            (Path(tokenizer_dir) / name).symlink_to(directory / name)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+    if len(tokenizer) != expect.mask_token_id + 1 or any(
+        getattr(tokenizer, field) != getattr(expect, field) for field in fields[-4:]
+    ):
+        parser.error("loaded tokenizer does not match student vocabulary size or special token IDs")
+
+    use_safetensors, weight_files = _student_weight_files(directory, parser)
+    files.update({name: sha256_file(directory / name) for name in ("config.json", *weight_files)})
+    if (directory / "training_manifest.json").is_file():
+        files["training_manifest.json"] = sha256_file(directory / "training_manifest.json")
+    model, loading = AutoModel.from_pretrained(
+        directory,
+        config=cfg,
+        add_pooling_layer=False,
+        local_files_only=True,
+        use_safetensors=use_safetensors,
+        output_loading_info=True,
+    )
+    if loading["missing_keys"]:
+        parser.error(f"student checkpoint is missing weights: {sorted(loading['missing_keys'])}")
+    return StudentCheckpoint(directory, model, tokenizer, preset, manifest, files)
+
+
 def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
     try:
         import torch
@@ -260,11 +441,13 @@ def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
     local = path.is_dir()
     if local:
         model_id = str(path.resolve())
+        provenance = {"path": model_id, "files": checkpoint_file_hashes(Path(model_id))}
     elif path.is_absolute() or model_id.startswith(("./", "../")):
         raise FileNotFoundError(f"local model does not exist: {path}")
     else:
         config_path = Path(hf_hub_download(model_id, "config.json", revision=revision))
         resolved_revision = config_path.parent.name
+        provenance = {"model_id": model_id, "revision": resolved_revision}
     tokenizer = AutoTokenizer.from_pretrained(
         model_id, revision=resolved_revision if not local else None
     )
@@ -272,35 +455,23 @@ def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
         model_id, revision=resolved_revision if not local else None, add_pooling_layer=False
     )
     model.to(device=device, dtype=torch.float32)
-    if local:
-        root = Path(model_id)
-        files = sorted(
-            p
-            for p in root.iterdir()
-            if p.is_file()
-            and (
-                p.name in {"config.json", "training_manifest.json"}
-                or p.name.startswith(("tokenizer", "special_tokens_map", "vocab", "merges"))
-                or p.name in {"model.safetensors", "pytorch_model.bin"}
-                or (
-                    p.name.startswith("model-")
-                    and p.name.endswith((".safetensors", ".safetensors.index.json"))
-                )
-                or (
-                    p.name.startswith("pytorch_model-")
-                    and p.name.endswith((".bin", ".bin.index.json"))
-                )
-            )
-        )
-        provenance = {"path": model_id, "files": {p.name: sha256_file(p) for p in files}}
-    else:
-        provenance = {"model_id": model_id, "revision": resolved_revision}
     return model, tokenizer, provenance
 
 
-def encode_texts(model, tokenizer, texts, *, device, max_length):
+def pool_and_normalize(hidden_states, attention_mask, pooling: str = "mean"):
+    """Pool token states (masked mean, or the first/CLS token) in fp32 and L2-normalize."""
+    import torch.nn.functional as functional
+
     from src.bangla_embeddings.student import mean_pool_and_normalize
 
+    if pooling == "cls":
+        return functional.normalize(hidden_states[:, 0].float(), p=2, dim=-1)
+    if pooling != "mean":
+        raise ValueError(f"unknown pooling: {pooling}")
+    return mean_pool_and_normalize(hidden_states, attention_mask)
+
+
+def encode_texts(model, tokenizer, texts, *, device, max_length, pooling="mean"):
     length = min(max_length, tokenizer.model_max_length)
     inputs = tokenizer(
         texts,
@@ -312,7 +483,26 @@ def encode_texts(model, tokenizer, texts, *, device, max_length):
         return_tensors="pt",
     )
     inputs = {k: v.to(device) for k, v in inputs.items()}
-    return mean_pool_and_normalize(model(**inputs).last_hidden_state, inputs["attention_mask"])
+    return pool_and_normalize(model(**inputs).last_hidden_state, inputs["attention_mask"], pooling)
+
+
+def start_wandb(args: argparse.Namespace):
+    """Open a W&B training run when ``--wandb-project`` is set; otherwise return None."""
+    if args.wandb_project is None:
+        return None
+    import wandb
+
+    manifest = _manifest(args)
+    config = hyperparameters(args) | {
+        "data_manifest_sha256": None if manifest is None else manifest["sha256"]
+    }
+    return wandb.init(
+        project=args.wandb_project,
+        group=args.wandb_group,
+        name=args.wandb_name,
+        job_type="train",
+        config=config,
+    )
 
 
 def mine_negatives(rows, max_negatives):
@@ -370,13 +560,15 @@ def contrastive_batch_loss(
     from src.bangla_embeddings.losses import info_nce_loss, margin_mse_loss
 
     negatives, edges = mine_negatives(rows, max_negatives)
-    passages = [r["positive"] for r in rows] + negatives
+    queries = [r["query"] for r in rows]
+    positives = [r["positive"] for r in rows]
+    passages = positives + negatives
 
     def encode(enc_model, enc_tokenizer, query_prefix, passage_prefix):
         q = encode_texts(
             enc_model,
             enc_tokenizer,
-            [query_prefix + r["query"] for r in rows],
+            [query_prefix + text for text in queries],
             device=device,
             max_length=max_length,
         )
@@ -390,8 +582,22 @@ def contrastive_batch_loss(
         return q, p
 
     q, p = encode(model, tokenizer, *prefixes)
+    mask = None
+    if len(set(positives)) < len(rows) or len(set(queries)) < len(rows):
+        known_positives: dict[str, set[str]] = defaultdict(set)
+        for query, positive in zip(queries, positives, strict=True):
+            known_positives[query].add(positive)
+        mask = torch.tensor(
+            [[positive in known_positives[query] for positive in positives] for query in queries],
+            dtype=torch.bool,
+            device=q.device,
+        )
     loss = info_nce_loss(
-        q, p[: len(rows)], p[len(rows) :] if negatives else None, temperature=temperature
+        q,
+        p[: len(rows)],
+        p[len(rows) :] if negatives else None,
+        temperature=temperature,
+        false_negative_mask=mask,
     )
     if teacher is None or not edges:
         return loss
@@ -416,9 +622,9 @@ def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.a
     Each cycle visits every source once in a freshly shuffled order; rows come from
     shuffled per-source pools that reshuffle when exhausted.
     """
-    pools: dict[int, array.array] = {}
+    pools: dict[int, array.array] = defaultdict(lambda: array.array("Q"))
     for index, source in enumerate(row_sources):
-        pools.setdefault(source, array.array("Q")).append(index)
+        pools[source].append(index)
     names = sorted(pools)
     for pool in pools.values():
         rng.shuffle(pool)
@@ -436,7 +642,7 @@ def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.a
     return order
 
 
-def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefix):
+def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefixes):
     """Cache ``model``'s current anchor embeddings; return a per-batch retention loss."""
     import torch
 
@@ -444,8 +650,12 @@ def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefix):
 
     device, _, autocast = runtime
 
+    def row_prefix(row):
+        default_role = "query" if row.get("source") == "wands_train" else "passage"
+        return prefixes[0] if row.get("role", default_role) == "query" else prefixes[1]
+
     def encode(ids):
-        texts = [prefix + r["text"] for r in anchors.get(ids)]
+        texts = [row_prefix(r) + r["text"] for r in anchors.get(ids)]
         return encode_texts(model, tokenizer, texts, device=device, max_length=args.max_length)
 
     cached = torch.empty((len(anchors), model.config.hidden_size), dtype=torch.float32)
@@ -480,18 +690,29 @@ def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
     if args.warmup_steps >= total_updates:
         raise ValueError("--warmup-steps must be less than total optimizer updates")
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay, foreach=False
+        model.parameters(), lr=args.lr, weight_decay=args.weight_decay, foreach=False, fused=False
     )
     scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_updates)
     scaler = (
         torch.amp.GradScaler("cuda") if (device.type == "cuda" and precision == "fp16") else None
     )
+    step_applied = False
+    # With unfused AdamW, GradScaler only calls optimizer.step() on a finite update.
+    if scaler is not None:
+
+        def on_optimizer_step(_optimizer, _args, _kwargs):
+            nonlocal step_applied
+            step_applied = True
+
+        optimizer.register_step_post_hook(on_optimizer_step)
     rng = random.Random(args.seed)
+    run = start_wandb(args)
     steps = 0
-    final_loss = float("nan")
+    final_loss = None
     log_total = 0.0
     log_rows = 0
     model.to(device=device, dtype=torch.float32)
+    window_size = args.batch_size * args.grad_accum_steps
     for epoch in range(args.epochs):
         model.train()
         if balance_sources:
@@ -501,17 +722,13 @@ def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
             rng.shuffle(order)
         epoch_total = 0.0
         epoch_rows = 0
-        for start in range(0, len(order), args.batch_size * args.grad_accum_steps):
-            window = []
-            for off in range(
-                start,
-                min(len(order), start + args.batch_size * args.grad_accum_steps),
-                args.batch_size,
-            ):
-                window.append(order[off : off + args.batch_size])
-            window_rows = sum(map(len, window))
+        for start in range(0, len(order), window_size):
+            end = min(len(order), start + window_size)
+            window_rows = end - start
+            window_total = 0.0
             optimizer.zero_grad(set_to_none=True)
-            for indexes in window:
+            for off in range(start, end, args.batch_size):
+                indexes = order[off : min(end, off + args.batch_size)]
                 rows = data.get(indexes)
                 with autocast():
                     loss = loss_fn(rows, indexes)
@@ -520,46 +737,73 @@ def run_training(model, data, args, runtime, loss_fn, *, balance_sources=False):
                     scaler.scale(scaled).backward()
                 else:
                     scaled.backward()
-                epoch_total += float(loss.detach()) * len(rows)
-                log_total += float(loss.detach()) * len(rows)
-            epoch_rows += window_rows
-            log_rows += window_rows
+                window_total += float(loss.detach()) * len(rows)
             if scaler is not None:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                step_applied = False
                 scaler.step(optimizer)
                 scaler.update()
+                if not step_applied:
+                    continue
             else:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
             scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
+            epoch_total += window_total
+            epoch_rows += window_rows
+            log_total += window_total
+            log_rows += window_rows
             steps += 1
             if steps % args.log_every == 0:
-                print(
-                    f"step {steps}/{total_updates}: loss={log_total / log_rows:.6f} "
-                    f"lr={scheduler.get_last_lr()[0]:.3e}"
-                )
+                loss_value = log_total / log_rows
+                lr_value = scheduler.get_last_lr()[0]
+                print(f"step {steps}/{total_updates}: loss={loss_value:.6f} lr={lr_value:.3e}")
+                if run is not None:
+                    run.log(
+                        {"train/loss": loss_value, "train/lr": lr_value, "train/epoch": epoch + 1},
+                        step=steps,
+                    )
                 log_total = 0.0
                 log_rows = 0
             if steps == total_updates:
                 break
-        final_loss = epoch_total / epoch_rows
-        print(
-            f"epoch {epoch + 1}/{args.epochs}: loss={final_loss:.6f} "
-            f"device={device} precision={precision}"
-        )
+        if epoch_rows:
+            final_loss = epoch_total / epoch_rows
+            print(
+                f"epoch {epoch + 1}/{args.epochs}: loss={final_loss:.6f} "
+                f"device={device} precision={precision}"
+            )
+            if run is not None:
+                run.log({"train/epoch_loss": final_loss, "train/epoch": epoch + 1}, step=steps)
         if steps == total_updates:
             break
+    optimizer.zero_grad(set_to_none=True)
+    if final_loss is None:
+        raise ValueError("training completed without a successful optimizer update")
+    if run is not None:
+        run.summary.update({"optimizer_steps": steps, "final_loss": final_loss})
+        run.finish()
     return steps, final_loss
 
 
 def save_checkpoint(
-    model, tokenizer, output_dir: Path, manifest: dict[str, Any], *, save_tokenizer=True
+    model,
+    output_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    tokenizer=None,
+    student_parent: StudentCheckpoint | None = None,
 ):
     output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output_dir)
-    if save_tokenizer:
+    if student_parent is not None:
+        for name in STUDENT_TOKENIZER_FILES:
+            target = output_dir / name
+            shutil.copyfile(student_parent.directory / name, target)
+            if sha256_file(target) != student_parent.files[name]:
+                raise ValueError(f"{name} changed since loading the student checkpoint")
+    elif tokenizer is not None:
         tokenizer.save_pretrained(output_dir)
     write_manifest(output_dir / "training_manifest.json", manifest)
 
@@ -602,7 +846,7 @@ def main(argv: list[str] | None = None) -> None:
     retention = None
     if args.english_retention_weight:
         retention = make_anchor_retention(
-            model, tokenizer, anchors, args, runtime, prefix=E5_PREFIXES[1]
+            model, tokenizer, anchors, args, runtime, prefixes=E5_PREFIXES
         )
 
     def loss_fn(rows, indexes):
@@ -643,7 +887,7 @@ def main(argv: list[str] | None = None) -> None:
         "optimizer_steps": steps,
         "final_loss": final,
     }
-    save_checkpoint(model, tokenizer, args.output_dir, manifest)
+    save_checkpoint(model, args.output_dir, manifest, tokenizer=tokenizer)
     train.handle.close()
     anchors.handle.close()
 
