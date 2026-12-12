@@ -1,54 +1,63 @@
-# Colab GPU workflow
+# Remote GPU workflow (Colab & Modal)
 
-Run preparation and leakage checks locally from the repository root:
+Run data preparation, leakage checks, and unit tests locally from the repository root:
 
 ```sh
 uv run python scripts/generate_banglish_views.py
 uv run python scripts/build_training_splits.py
-uv run python scripts/colab_run.py --dry-run
+uv run python scripts/sanitize_training_inputs.py --check \
+  --distill data/prepared/distill_corpus.jsonl \
+  --parallel data/prepared/parallel_distill.jsonl \
+  --anchors data/prepared/teacher_anchors.jsonl \
+  --contrastive data/prepared/contrastive_train.jsonl
 ```
 
-The dry run is offline and prints the inputs, commands, transfer phases, and local report path without reading staged data or contacting Colab. For a real baseline run, make sure Colab CLI authentication and a GPU-capable account are configured, then run:
+## Google Colab (`scripts/colab_run.py`)
+
+`scripts/colab_run.py` manages Colab GPU VMs over `colab ssh` with deterministic, SHA-256-verified 7.5 MiB chunked transfers and detached jobs that survive WebSocket drops.
+
+1. **Provision a session** (creates the VM, uploads the code/data bundle, and installs the pinned `/content/venv` matching the Modal image; safe to re-run):
 
 ```sh
-uv run python scripts/colab_run.py step1 --gpu T4 --source miracl-bn-dev --name e5-base-miracl-bn
+uv run python scripts/colab_run.py up --session bnc-1 --gpu l4
 ```
 
-Use `--colab-bin /path/to/colab` when the installed CLI is not at its default path. A session is created only after local inputs and checksums validate, and is stopped after success or failure. Each run writes downloaded, parsed JSON reports under `outputs/colab/<run-name>/`; the evaluator's report is `outputs/eval/<name>.json` in the remote package and is retrieved into that run directory.
-
-The synthetic Tier 1b control is diagnostic only, not natural Banglish. Keep it separate from the human-retyped Tier 1 benchmark:
+2. **Push extra files or checkpoints** (repo-relative paths):
 
 ```sh
-uv run python scripts/colab_run.py step1 --source miracl-bn-dev \
-  --query-file data/eval_synthetic/miracl-bn-dev-synthetic-banglish.jsonl \
-  --name synthetic-banglish --run-name tier-1b-synthetic
+uv run python scripts/colab_run.py push --session bnc-1 checkpoints/student-x
 ```
 
-WANDS evaluation uses the prepared held-out query assignment and the full staged WANDS qrels/documents; its query IDs select only the held-out rows:
+3. **Run detached commands and follow logs** (`wait` keeps the Colab kernel busy so idle reclamation does not kill long jobs):
 
 ```sh
-uv run python scripts/colab_run.py step1 --source wands-en \
-  --query-file data/prepared/wands_split/wands_eval/queries.jsonl \
-  --name wands-heldout --run-name wands-eval
+uv run python scripts/colab_run.py start --session bnc-1 --name eval-x --cmd \
+  'python -m scripts.benchmark_suite --suite full --model checkpoints/student-x \
+   --pooling mean --query-prefix "query: " --passage-prefix "passage: " \
+   --device cuda --dtype bf16 --max-length 512 --batch-size 256 --tag x'
+uv run python scripts/colab_run.py wait --session bnc-1 --name eval-x
+uv run python scripts/colab_run.py status --session bnc-1 --name eval-x
+uv run python scripts/colab_run.py tail --session bnc-1 --name eval-x -n 100
 ```
 
-WANDS assignments are query folds, not retrieval training rows. Use `data/prepared/contrastive_train.jsonl` for training.
-
-The training steps require these entry points to exist in the checkout: `scripts/train_teacher.py`, `scripts/distill_student.py`, and `scripts/train_student_contrastive.py`. Supply their real argument vectors as JSON arrays and their real JSON report paths; the wrapper intentionally does not invent trainer flags:
+4. **Pull outputs/checkpoints and stop the VM**:
 
 ```sh
-TEACHER_ARGS='[]'
-TEACHER_REPORT=outputs/train_teacher.json
-uv run python scripts/colab_run.py step2 --teacher-args "$TEACHER_ARGS" \
-  --teacher-result "$TEACHER_REPORT" --fetch checkpoints/teacher
-
-DISTILL_ARGS='[]'
-STUDENT_ARGS='[]'
-DISTILL_REPORT=outputs/distill_student.json
-STUDENT_REPORT=outputs/train_student_contrastive.json
-uv run python scripts/colab_run.py step3 --distill-args "$DISTILL_ARGS" \
-  --student-args "$STUDENT_ARGS" --distill-result "$DISTILL_REPORT" \
-  --student-result "$STUDENT_REPORT" --include checkpoints/teacher
+uv run python scripts/colab_run.py pull --session bnc-1 outputs/benchmarks/x.json outputs/benchmarks
+uv run python scripts/colab_run.py down --session bnc-1
 ```
 
-Step 2 retrieves the teacher checkpoint requested with `--fetch`; Step 3 packages it with `--include`, runs tokenizer export and student distillation before contrastive training, then retrieves both JSON reports. Step 2/3 require `data/prepared/manifest.json` and verify prepared corpus checksums before leasing a GPU. Choose a GPU available to the Colab subscription; accelerator availability and runtime duration are controlled by Colab. No raw source datasets or evaluation artifacts are uploaded for training steps.
+Optional environment variables (`WANDB_BASE_URL`, `WANDB_ENTITY`, `WANDB_PROJECT`, `WANDB_API_KEY`, `HF_TOKEN`) are forwarded to remote jobs when set locally; if `WANDB_API_KEY` is unset, `colab_run.py` checks `~/.netrc` for the W&B host and skips W&B auth if absent.
+
+## Modal (`scripts/modal_run.py`) and experiment recipes (`scripts/hillclimb.sh`)
+
+`scripts/modal_run.py` runs commands on Modal (`l4`, `a100`, `h100`, `cpu`) against the shared `bangla-embed` volume with the same pinned environment (`torch==2.14.1`, `transformers==5.26.0`, `banglatok==0.6.2`):
+
+```sh
+modal run scripts/modal_run.py::sync
+modal run --detach scripts/modal_run.py::run --gpu h100 --cmd 'bash scripts/hillclimb.sh train j-ens-base-long4'
+modal run scripts/modal_run.py::run --gpu l4 --cmd 'bash scripts/hillclimb.sh soup j-ens-base-long4 0.5'
+modal volume get --force bangla-embed outputs/benchmarks/hc03-j-ens-base-long4-soup5.json outputs/benchmarks/
+```
+
+`scripts/hillclimb.sh` orchestrates leakage verification, two-stage distillation, contrastive polish, checkpoint interpolation (`scripts/soup_checkpoints.py`), and frozen full-suite evaluation. Both `colab_run.py` and `modal_run.py` exclude non-commercial `research-only` data sources.

@@ -1,487 +1,745 @@
-#!/usr/bin/env python3
-"""Run retrieval and training commands on a Colab GPU through the installed CLI."""
+"""Run repo commands on a Google Colab GPU VM; the Colab counterpart of ``modal_run.py``.
+
+Transport is ``colab ssh -s SESSION -- CMD`` (short calls, retried on drops). Files move as a
+deterministic ``.tar.gz`` split into 7.5 MiB parts, each verified by sha256 on arrival; the whole
+archive is verified again before extraction. On the VM the repo lives at
+/content/bangla-embeddings (``data``, ``checkpoints``, ``outputs`` mirror the local repo), the
+environment at /content/venv (same pins as the Modal image), HF_HOME=/content/hf, and jobs write
+/content/jobs/JOB.{log,pid,exit}.
+
+Bring a session up (create, push the eval/training bundle, install the pinned env; idempotent)::
+
+    python scripts/colab_run.py up --session bnc-1 --gpu l4
+
+Push extra files or directories (paths relative to the repo root)::
+
+    python scripts/colab_run.py push --session bnc-1 checkpoints/student-x
+
+Run a command detached in the repo dir with W&B env set, then follow it::
+
+    python scripts/colab_run.py start --session bnc-1 --name eval-x --cmd 'python -m \\
+        scripts.benchmark_suite --suite full --model checkpoints/student-x --pooling mean \\
+        --query-prefix "query: " --passage-prefix "passage: " --device cuda --dtype bf16 \\
+        --max-length 512 --batch-size 256 --tag x --wandb-project bangla-embeddings'
+    python scripts/colab_run.py wait --session bnc-1 --name eval-x
+    python scripts/colab_run.py status --session bnc-1 --name eval-x
+
+Pull results back (lands at LOCAL_DIR/<basename>), then stop the VM::
+
+    python scripts/colab_run.py pull --session bnc-1 outputs/benchmarks/x.json outputs/benchmarks
+    python scripts/colab_run.py down --session bnc-1
+"""
 
 from __future__ import annotations
 
 import argparse
-import json
+import gzip
+import hashlib
+import itertools
+import netrc
+import os
 import re
+import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
-import uuid
-from pathlib import Path, PurePosixPath
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from urllib.parse import urlparse
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-from scripts.common import sha256_file  # noqa: E402
+COLAB = Path.home() / ".local" / "bin" / "colab"
+LOCAL_ROOT = Path(__file__).resolve().parent.parent
+REPO = "/content/bangla-embeddings"
+XFER = "/content/xfer"
+JOBS = "/content/jobs"
+VENV = "/content/venv"
+HF_HOME = "/content/hf"
+ENV_RECORD = "/content/env.json"
+SETUP_JOB = "_setup"
+CHUNK_BYTES = 7_864_320  # 7.5 MiB: `colab` transfers stay reliable below ~8 MiB.
+GPUS = ("h100", "a100", "g4", "l4", "t4")
 
-DEFAULT_COLAB = Path("/Users/abir/.local/bin/colab")
-CHUNK_BYTES = 8 * 1024 * 1024
-SKIP_DIRS = {".git", ".venv", "__pycache__"}
+# Same pins as the Modal image in scripts/modal_run.py.
+PYTHON = "3.12"
+TORCH = "torch==2.14.1"
+TORCH_INDEX = "https://download.pytorch.org/whl/{}"
+PACKAGES = (
+    "transformers==5.26.0",
+    "banglatok==0.6.2",
+    "safetensors",
+    "numpy",
+    "pyarrow",
+    "tqdm",
+    "wandb",
+    "huggingface_hub",
+)
+# Torch CUDA builds, newest first, with the driver CUDA major version each needs (CUDA minor
+# version compatibility lets any 12.x driver run cu12x wheels; setup verifies a GPU op anyway).
+TORCH_BUILDS = (("cu130", 13), ("cu129", 12), ("cu128", 12), ("cu126", 12))
 
+BUNDLE = (
+    "pyproject.toml",
+    "uv.lock",
+    "README.md",
+    "src",
+    "scripts",
+    "data/eval_synthetic",
+    "data/prepared/hillclimb-modal-03",
+    # Read by `benchmark_suite --suite full`: data/sources/<source> and the WANDS holdout.
+    "data/sources/miracl-bn-corpus",
+    "data/sources/miracl-bn-dev",
+    "data/sources/belebele-bn",
+    "data/sources/indicqa-bn-eval",
+    "data/sources/banglatlit-bn-test",
+    "data/sources/dakshina-bn-test",
+    "data/sources/wands-en",
+    # Read by the leakage check in `hillclimb.sh train` (check_leakage.RETRIEVAL_EVAL_SOURCES).
+    "data/sources/mrtydi-bn-test",
+)
+OPTIONAL_BUNDLE = ("data/prepared/wands_split",)
+SKIPPED_NAMES = frozenset({"__pycache__", ".DS_Store", ".pytest_cache", ".ruff_cache"})
 
-def _repo_path(value: str) -> Path:
-    path = Path(value)
-    if path.is_absolute() or ".." in path.parts or not path.parts:
-        raise argparse.ArgumentTypeError(f"expected repo-relative path without traversal: {value}")
-    return path
-
-
-def _argv_json(value: str) -> list[str]:
-    try:
-        result = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"invalid trainer argument JSON: {exc.msg}") from exc
-    if not isinstance(result, list) or any(not isinstance(part, str) for part in result):
-        raise argparse.ArgumentTypeError("trainer args must be a JSON array of strings")
-    return result
-
-
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", nargs="?", choices=("step1", "step2", "step3"), default="step1")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--colab-bin", type=Path, default=DEFAULT_COLAB)
-    parser.add_argument("--gpu", choices=("T4", "L4", "G4", "H100", "A100"), default="T4")
-    parser.add_argument("--run-name")
-    parser.add_argument("--include", action="append", type=_repo_path, default=[])
-    parser.add_argument("--fetch", action="append", type=_repo_path, default=[])
-    parser.add_argument("--pip-package", action="append", default=[])
-    parser.add_argument("--source", default="miracl-bn-dev")
-    parser.add_argument("--model", default="intfloat/multilingual-e5-base")
-    parser.add_argument("--query-file", type=_repo_path)
-    parser.add_argument("--candidate-mode", choices=("full", "judged"), default="full")
-    parser.add_argument("--name", default="banglish-baseline")
-    parser.add_argument("--teacher-args", type=_argv_json)
-    parser.add_argument("--distill-args", type=_argv_json)
-    parser.add_argument("--student-args", type=_argv_json)
-    parser.add_argument(
-        "--teacher-result", type=_repo_path, default=Path("outputs/train_teacher.json")
-    )
-    parser.add_argument(
-        "--distill-result", type=_repo_path, default=Path("outputs/distill_student.json")
-    )
-    parser.add_argument(
-        "--student-result", type=_repo_path, default=Path("outputs/train_student_contrastive.json")
-    )
-    return parser
-
-
-def _validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    args.run_name = args.run_name or args.step
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_name):
-        parser.error("--run-name must match [A-Za-z0-9][A-Za-z0-9_.-]*")
-    permitted = {
-        "step1": set(),
-        "step2": {"teacher_args"},
-        "step3": {"distill_args", "student_args"},
-    }[args.step]
-    for name in ("teacher_args", "distill_args", "student_args"):
-        if getattr(args, name) is not None and name not in permitted:
-            parser.error(f"--{name.replace('_', '-')} is not valid for {args.step}")
-    if args.step == "step1" and args.query_file:
-        if args.source == "wands-en" and args.query_file != Path(
-            "data/prepared/wands_split/wands_eval/queries.jsonl"
-        ):
-            parser.error("WANDS evaluation requires the prepared wands_eval query override")
-        if args.source not in {"wands-en", "miracl-bn-dev", "mrtydi-bn-test", "belebele-bn"}:
-            parser.error("query override unsupported for this retrieval source")
-    if args.step in {"step2", "step3"}:
-        if any(
-            p.suffix != ".json"
-            for p in (args.teacher_result, args.distill_result, args.student_result)
-        ):
-            parser.error("report paths must end with .json")
-        if any(p.parts[0] == "data" for p in args.include):
-            parser.error("training steps do not upload data/ paths")
+DEFAULT_WANDB_HOST = "api.wandb.ai"
+JOB_ENV = {
+    "HF_HOME": HF_HOME,
+    "PYTHONPATH": REPO,
+    "PYTHONUNBUFFERED": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+}
+JOB_EXISTS = 3
 
 
-def _verified(manifest_path: Path, name: str) -> Path:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected = manifest.get("files", {}).get(name, {}).get("sha256")
-    artifact = manifest_path.parent / name
-    if not isinstance(expected, str) or not artifact.is_file() or sha256_file(artifact) != expected:
-        raise ValueError(f"Prepared artifact checksum mismatch: {artifact}")
-    return artifact
+class RemoteError(RuntimeError):
+    pass
 
 
-def _plan(args: argparse.Namespace) -> tuple[list[list[str]], list[Path], list[str], list[str]]:
-    scripts = ROOT / "scripts"
-    files = [ROOT / "pyproject.toml"]
-    reports: list[str] = []
-    commands: list[list[str]] = []
-    fetch = [path.as_posix() for path in args.fetch]
-    if args.step == "step1":
-        source = (ROOT / "data/sources" / args.source).resolve()
-        if not source.is_relative_to((ROOT / "data/sources").resolve()):
-            raise ValueError("--source must resolve within data/sources")
-        source_manifest = source / "manifest.json"
-        if not source_manifest.is_file():
-            raise FileNotFoundError(source_manifest)
-        metadata = json.loads(source_manifest.read_text(encoding="utf-8"))
-        files.extend((scripts / "eval_retrieval.py", source_manifest))
-        if "pairs.jsonl" in metadata.get("files", {}):
-            if args.query_file:
-                raise ValueError("query-file is unsupported for pair sources")
-            files.append(source / "pairs.jsonl")
-        else:
-            files.extend((source / "queries.jsonl", source / "qrels.jsonl"))
-            corpus = (source / metadata.get("corpus_source", ".")).resolve()
-            if not corpus.is_relative_to((ROOT / "data/sources").resolve()):
-                raise ValueError("corpus_source escapes data/sources")
-            files.append(corpus / "manifest.json")
-            files.append(corpus / "documents.jsonl")
-            if args.query_file:
-                override = (ROOT / args.query_file).resolve()
-                if not override.is_relative_to(ROOT.resolve()) or not override.is_file():
-                    raise FileNotFoundError(override)
-                files.append(override)
-                if args.source == "wands-en":
-                    prepared = ROOT / "data/prepared/manifest.json"
-                    _verified(prepared, "wands_split/wands_eval/queries.jsonl")
-                    files.append(prepared)
-                elif args.source == "miracl-bn-dev":
-                    view_manifest = override.with_name(f"{override.stem}.manifest.json")
-                    if not view_manifest.is_file():
-                        raise FileNotFoundError(view_manifest)
-                    files.append(view_manifest)
-        command = [
-            sys.executable,
-            "scripts/eval_retrieval.py",
-            "--source",
-            args.source,
-            "--model",
-            args.model,
-            "--device",
-            "cuda",
-            "--name",
-            args.name,
-            "--candidate-mode",
-            args.candidate_mode,
-        ]
-        if args.query_file:
-            command.extend(
-                ("--query-file", f"/content/bangla-embeddings/{args.query_file.as_posix()}")
-            )
-        commands.append(command)
-        reports.append(f"outputs/eval/{args.name}.json")
-    else:
-        manifest = ROOT / "data/prepared/manifest.json"
-        if not manifest.is_file():
-            raise FileNotFoundError(manifest)
-        files.extend((manifest, _verified(manifest, "contrastive_train.jsonl")))
-        if args.step == "step2":
-            entry = scripts / "train_teacher.py"
-            if not entry.is_file():
-                raise FileNotFoundError(entry)
-            files.append(entry)
-            commands.append(
-                [sys.executable, "scripts/train_teacher.py", *(args.teacher_args or [])]
-            )
-            reports.append(args.teacher_result.as_posix())
-        else:
-            files.append(_verified(manifest, "distill_corpus.jsonl"))
-            names = ("verify_tokenizer.py", "distill_student.py", "train_student_contrastive.py")
-            for name in names:
-                script = scripts / name
-                if not script.is_file():
-                    raise FileNotFoundError(script)
-                files.append(script)
-            commands.extend(
-                (
-                    [
-                        sys.executable,
-                        "scripts/verify_tokenizer.py",
-                        "--export-hf",
-                        "artifacts/bn-bpe-28k-hf",
-                    ],
-                    [sys.executable, "scripts/distill_student.py", *(args.distill_args or [])],
-                    [
-                        sys.executable,
-                        "scripts/train_student_contrastive.py",
-                        *(args.student_args or []),
-                    ],
-                )
-            )
-            reports.extend((args.distill_result.as_posix(), args.student_result.as_posix()))
-    for include in args.include:
-        path = (ROOT / include).resolve()
-        if not path.exists() or not path.is_relative_to(ROOT.resolve()):
-            raise FileNotFoundError(path)
-        files.append(path)
-    return commands, files, reports, fetch
+def say(message: str) -> None:
+    print(f"[colab_run {time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
-def _dry(args: argparse.Namespace) -> None:
-    if args.step == "step1":
-        commands = [
-            [
-                sys.executable,
-                "scripts/eval_retrieval.py",
-                "--source",
-                args.source,
-                "--model",
-                args.model,
-                "--device",
-                "cuda",
-                "--name",
-                args.name,
-                "--candidate-mode",
-                args.candidate_mode,
-            ]
-        ]
-        if args.query_file:
-            commands[0].extend(("--query-file", f"/content/{args.query_file.as_posix()}"))
-        reports = [f"outputs/eval/{args.name}.json"]
-        inputs = [f"data/sources/{args.source}"]
-    elif args.step == "step2":
-        commands = [[sys.executable, "scripts/train_teacher.py", *(args.teacher_args or [])]]
-        reports, inputs = (
-            [args.teacher_result.as_posix()],
-            ["data/prepared/contrastive_train.jsonl"],
-        )
-    else:
-        commands = [
-            [
-                sys.executable,
-                "scripts/verify_tokenizer.py",
-                "--export-hf",
-                "artifacts/bn-bpe-28k-hf",
-            ],
-            [sys.executable, "scripts/distill_student.py", *(args.distill_args or [])],
-            [sys.executable, "scripts/train_student_contrastive.py", *(args.student_args or [])],
-        ]
-        reports = [args.distill_result.as_posix(), args.student_result.as_posix()]
-        inputs = ["data/prepared/contrastive_train.jsonl", "data/prepared/distill_corpus.jsonl"]
-    print(f"step: {args.step}; gpu: {args.gpu}; inputs: {' '.join(inputs)}")
-    print("commands: " + " && ".join(shlex.join(command) for command in commands))
-    print(
-        f"colab: new --session <bangla-12hex> --gpu {args.gpu} -> upload <8MiB-parts> -> "
-        "exec --timeout 0 -> download <result-parts> -> stop"
-    )
-    print(
-        "local results: " + ", ".join(f"outputs/colab/{args.run_name}/{name}" for name in reports)
-    )
+# ---------------------------------------------------------------- pure helpers
 
 
-def _files(paths: list[Path]) -> list[Path]:
-    found: set[Path] = set()
-    for path in paths:
+def torch_indexes(cuda_version: tuple[int, int]) -> list[str]:
+    """Torch wheel indexes the driver can run, preferring the Modal image's cu130 build."""
+    return [name for name, major in TORCH_BUILDS if cuda_version[0] >= major]
+
+
+def parse_cuda_version(nvidia_smi: str) -> tuple[int, int]:
+    match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", nvidia_smi)
+    if match is None:
+        raise RemoteError("nvidia-smi did not report a CUDA version")
+    return int(match[1]), int(match[2])
+
+
+def iter_files(root: Path, paths: Sequence[str]) -> Iterator[str]:
+    """Repo-relative POSIX paths of every file under ``paths``, sorted, caches skipped."""
+    found: set[str] = set()
+    for rel in paths:
+        path = root / rel
         if not path.exists():
             raise FileNotFoundError(path)
-        if path.is_symlink():
-            raise ValueError(f"refusing symlink: {path}")
-        candidates = [path] if path.is_file() else list(path.rglob("*"))
-        for candidate in candidates:
-            if candidate.is_symlink():
-                raise ValueError(f"refusing symlink: {candidate}")
-            if candidate.is_file() and not any(
-                part in SKIP_DIRS or part == ".env" or part.startswith(".env.")
-                for part in candidate.relative_to(ROOT).parts
-            ):
-                found.add(candidate)
-    return sorted(found)
+        if path.is_file():
+            found.add(path.relative_to(root).as_posix())
+            continue
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=True):
+            dirnames[:] = [name for name in dirnames if name not in SKIPPED_NAMES]
+            for name in filenames:
+                if name not in SKIPPED_NAMES and not name.endswith(".pyc"):
+                    found.add((Path(dirpath) / name).relative_to(root).as_posix())
+    yield from sorted(found)
 
 
-def _chunks(path: Path, directory: Path, prefix: str) -> list[Path]:
-    result = []
-    with path.open("rb") as source:
-        number = 0
-        while data := source.read(CHUNK_BYTES):
-            part = directory / f"{prefix}-{number:04d}.part"
-            part.write_bytes(data)
-            result.append(part)
-            number += 1
-    return result
+def write_archive(root: Path, paths: Sequence[str], dest: Path) -> int:
+    """Write a byte-reproducible tar.gz of ``paths`` (fixed mtimes/owners); return file count."""
+    count = 0
+    with (
+        dest.open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as packed,
+        tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as tar,
+    ):
+        for rel in iter_files(root, paths):
+            source = root / rel
+            info = tarfile.TarInfo(rel)
+            stat = source.stat()
+            info.size = stat.st_size
+            info.mode = stat.st_mode & 0o755
+            with source.open("rb") as stream:
+                tar.addfile(info, stream)
+            count += 1
+    return count
 
 
-def _bootstrap(payload: dict) -> str:
-    script = """import hashlib,json,pathlib,subprocess,sys,tarfile
-p=json.loads(PAYLOAD)
-def sha(path):
- h=hashlib.sha256()
- with open(path,"rb") as f:
-  for b in iter(lambda:f.read(1048576),b""):h.update(b)
- return h.hexdigest()
-root=pathlib.Path("/content/bangla-embeddings");root.mkdir(parents=True,exist_ok=True)
-archive=pathlib.Path("/content/input.tar.gz")
-with archive.open("wb") as out:
- for part in p["parts"]:
-  with open("/content/"+part,"rb") as src:
-   while b:=src.read(1048576):out.write(b)
-if sha(archive)!=p["sha"]:raise RuntimeError("input archive checksum mismatch")
-with tarfile.open(archive,"r:gz") as tar:tar.extractall(root,filter="data")
-deps=p["packages"]
-subprocess.run([sys.executable,"-m","pip","install",*deps],check=True)
-for cmd in p["commands"]:subprocess.run(cmd,cwd=root,check=True)
-for name in p["reports"]:
- path=root/name
- if not path.is_file():raise FileNotFoundError(str(path))
- json.loads(path.read_text())
-for name in p["fetch"]:
- if not (root/name).exists():raise FileNotFoundError(name)
-archive=pathlib.Path("/content/results.tar.gz")
-with tarfile.open(archive,"w:gz") as tar:
- for name in p["reports"]+p["fetch"]:
-  path=root/name
-  if path.is_file():tar.add(path,arcname=name,recursive=False)
-  else:
-   for f in path.rglob("*"):
-    if f.is_file():tar.add(f,arcname=f.relative_to(root).as_posix(),recursive=False)
-parts=[]
-with archive.open("rb") as src:
- i=0
- while block:=src.read(CHUNK):
-  name=f"result-{i:04d}.part";pathlib.Path("/content",name).write_bytes(block);parts.append(name);i+=1
-pathlib.Path("/content/result-index.json").write_text(json.dumps({"parts":len(parts),"sha256":sha(archive)}))
-"""
-    return script.replace("PAYLOAD", repr(json.dumps(payload))).replace("CHUNK", str(CHUNK_BYTES))
+def plan_parts(archive: Path) -> tuple[str, list[tuple[str, int, int, str]]]:
+    """Archive sha256 and its parts as (name, offset, size, sha256)."""
+    whole = hashlib.sha256()
+    parts = []
+    with archive.open("rb") as stream:
+        for index in itertools.count():
+            data = stream.read(CHUNK_BYTES)
+            if not data:
+                break
+            whole.update(data)
+            name = f"part-{index:04d}"
+            parts.append((name, index * CHUNK_BYTES, len(data), hashlib.sha256(data).hexdigest()))
+    return whole.hexdigest(), parts
 
 
-def _run(args: argparse.Namespace) -> None:
-    commands, required, reports, fetch = _plan(args)
-    result_dir = ROOT / "outputs/colab" / args.run_name
-    if result_dir.exists():
-        raise FileExistsError(f"refusing to overwrite existing results: {result_dir}")
-    paths = _files(required + [ROOT / name for name in args.include])
-    session = "bangla-" + uuid.uuid4().hex[:12]
-    temp = Path(tempfile.mkdtemp(prefix="bangla-colab-"))
-    created = False
-    error: BaseException | None = None
-    try:
-        package = temp / "input.tar.gz"
-        with tarfile.open(package, "w:gz") as archive:
-            for path in paths:
-                archive.add(path, arcname=path.relative_to(ROOT).as_posix(), recursive=False)
-        chunks = _chunks(package, temp, "input")
-        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-        packages = (
-            project.get("dependencies", [])
-            + project.get("optional-dependencies", {}).get("eval", [])
-            + args.pip_package
-        )
-        payload = {
-            "sha": sha256_file(package),
-            "parts": [path.name for path in chunks],
-            "commands": [["python3", *command[1:]] for command in commands],
-            "reports": reports,
-            "fetch": fetch,
-            "packages": packages,
-        }
-        bootstrap = temp / "bootstrap.py"
-        bootstrap.write_text(_bootstrap(payload), encoding="utf-8")
-        subprocess.run(
-            [str(args.colab_bin), "new", "--session", session, "--gpu", args.gpu], check=True
-        )
-        created = True
-        for chunk in chunks:
-            subprocess.run(
-                [str(args.colab_bin), "upload", "--session", session, str(chunk), chunk.name],
-                check=True,
-            )
-        subprocess.run(
-            [
-                str(args.colab_bin),
-                "exec",
-                "--session",
-                session,
-                "--file",
-                str(bootstrap),
-                "--timeout",
-                "0",
-            ],
-            check=True,
-        )
-        remote_index = temp / "result-index.json"
-        subprocess.run(
-            [
-                str(args.colab_bin),
-                "download",
-                "--session",
-                session,
-                "result-index.json",
-                str(remote_index),
-            ],
-            check=True,
-        )
-        metadata = json.loads(remote_index.read_text())
-        if not isinstance(metadata.get("parts"), int) or metadata["parts"] <= 0:
-            raise ValueError("invalid remote result index")
-        result_archive = temp / "results.tar.gz"
-        with result_archive.open("wb") as output:
-            for number in range(metadata["parts"]):
-                chunk = temp / f"result-{number:04d}.part"
-                subprocess.run(
-                    [str(args.colab_bin), "download", "--session", session, chunk.name, str(chunk)],
-                    check=True,
-                )
-                with chunk.open("rb") as source:
-                    shutil.copyfileobj(source, output)
-        if sha256_file(result_archive) != metadata.get("sha256"):
-            raise ValueError("remote result archive checksum mismatch")
-        extracted = temp / "results"
-        extracted.mkdir()
-        with tarfile.open(result_archive, "r:gz") as archive:
-            for member in archive.getmembers():
-                if (
-                    not member.isfile()
-                    or PurePosixPath(member.name).is_absolute()
-                    or ".." in PurePosixPath(member.name).parts
-                ):
-                    raise ValueError(f"unsafe result member: {member.name}")
-            archive.extractall(extracted, filter="data")
-        for name in reports:
-            path = extracted / name
-            if not path.is_file():
-                raise FileNotFoundError(f"missing JSON result: {name}")
-            json.loads(path.read_text())
-        for name in fetch:
-            if not (extracted / name).exists():
-                raise FileNotFoundError(f"missing fetched artifact: {name}")
-        result_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = result_dir.parent / f".{args.run_name}-{uuid.uuid4().hex}"
-        shutil.copytree(extracted, staging)
-        staging.replace(result_dir)
-        print(f"Retrieved results: {result_dir}")
-    except BaseException as exc:
-        error = exc
-        raise
-    finally:
-        if created:
-            try:
-                subprocess.run([str(args.colab_bin), "stop", "--session", session], check=True)
-            except Exception as exc:
-                if error is None:
-                    raise
-                print(f"Colab cleanup failed: {exc}", file=sys.stderr)
-        shutil.rmtree(temp, ignore_errors=True)
+def parse_sha_listing(text: str) -> dict[str, str]:
+    """``sha256sum`` output -> {basename: digest}."""
+    rows = {}
+    for line in text.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and re.fullmatch(r"[0-9a-f]{64}", fields[0]):
+            rows[fields[1].lstrip("*").rsplit("/", 1)[-1]] = fields[0]
+    return rows
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    _validate(args, parser)
-    try:
-        if args.dry_run:
-            _dry(args)
+def remote_path(path: str) -> str:
+    return path if path.startswith("/") else f"{REPO}/{path}"
+
+
+def wandb_env(
+    netrc_path: Path | None = None, *, environ: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Job environment, forwarding optional W&B and Hugging Face credentials (never printed)."""
+    source_env = os.environ if environ is None else environ
+    env = dict(JOB_ENV)
+    for key in ("WANDB_BASE_URL", "WANDB_ENTITY", "WANDB_PROJECT", "WANDB_API_KEY"):
+        if value := source_env.get(key):
+            env[key] = value
+    if "WANDB_API_KEY" not in env:
+        host = urlparse(env.get("WANDB_BASE_URL", "")).hostname or DEFAULT_WANDB_HOST
+        try:
+            auth = netrc.netrc(netrc_path).authenticators(host)
+        except (FileNotFoundError, netrc.NetrcParseError):
+            auth = None
+        if auth is not None and auth[2]:
+            env["WANDB_API_KEY"] = auth[2]
+    if "HF_TOKEN" in source_env and source_env["HF_TOKEN"]:
+        env["HF_TOKEN"] = source_env["HF_TOKEN"]
+    else:
+        token = Path.home() / ".cache" / "huggingface" / "token"
+        if token.is_file() and token.read_text().strip():
+            env["HF_TOKEN"] = token.read_text().strip()
+    return env
+
+
+# ---------------------------------------------------------------- colab transport
+
+
+def colab(*args: str, timeout: float = 120, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(COLAB), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=capture,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def session_alive(session: str) -> bool:
+    listing = colab("sessions", timeout=60)
+    return listing.returncode == 0 and f"[{session}]" in listing.stdout
+
+
+def ssh_once(
+    session: str, script: str, *, data: bytes | None = None, timeout: float = 120
+) -> subprocess.CompletedProcess:
+    command = shlex.join(["bash", "-euo", "pipefail", "-c", script])
+    return subprocess.run(
+        [str(COLAB), "ssh", "-s", session, "--", command],
+        input=data if data is not None else b"",
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def ssh(
+    session: str,
+    script: str,
+    *,
+    data: bytes | None = None,
+    timeout: float = 120,
+    attempts: int = 4,
+    ok: Sequence[int] = (0,),
+) -> subprocess.CompletedProcess:
+    """Run an idempotent remote bash script; retry WebSocket drops and timeouts."""
+    for attempt in range(1, attempts + 1):
+        try:
+            result = ssh_once(session, script, data=data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            problem = f"timed out after {timeout:.0f}s"
         else:
-            _run(args)
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        subprocess.CalledProcessError,
-    ) as exc:
-        parser.exit(1, f"{exc}\n")
-    return 0
+            if result.returncode in ok:
+                return result
+            stderr = result.stderr.decode(errors="replace").strip()
+            problem = f"exit {result.returncode}: {stderr[-2000:]}"
+        if attempt == attempts:
+            raise RemoteError(f"remote command failed ({problem})")
+        say(f"ssh attempt {attempt}/{attempts} failed ({problem.splitlines()[0]}); retrying")
+        time.sleep(5 * attempt)
+    raise AssertionError("unreachable")
+
+
+def ssh_text(session: str, script: str, **kwargs) -> str:
+    return ssh(session, script, **kwargs).stdout.decode()
+
+
+# ---------------------------------------------------------------- transfers
+
+
+def send_archive(session: str, archive: Path, label: str) -> None:
+    """Upload ``archive`` in verified parts and extract it into the remote repo (idempotent)."""
+    started = time.monotonic()
+    digest, parts = plan_parts(archive)
+    stage = f"{XFER}/{digest}"
+    marker = f"{XFER}/{digest}.extracted"
+    size_mib = archive.stat().st_size / 2**20
+    listing = ssh_text(
+        session,
+        f"mkdir -p {stage}; if [ -e {marker} ]; then echo EXTRACTED; exit 0; fi; "
+        f"cd {stage}; sha256sum part-* 2>/dev/null || true",
+    )
+    if listing.startswith("EXTRACTED"):
+        say(f"{label}: archive {digest[:12]} already extracted; skipping")
+        return
+    have = parse_sha_listing(listing)
+    todo = [part for part in parts if have.get(part[0]) != part[3]]
+    say(
+        f"{label}: {size_mib:.1f} MiB in {len(parts)} parts, "
+        f"{len(parts) - len(todo)} already verified on VM"
+    )
+    with archive.open("rb") as stream:
+        for done, (name, offset, size, sha) in enumerate(todo, 1):
+            stream.seek(offset)
+            data = stream.read(size)
+            tick = time.monotonic()
+            for attempt in range(1, 5):
+                got = parse_sha_listing(
+                    ssh_text(
+                        session,
+                        f"cat > {stage}/.{name}; mv -f {stage}/.{name} {stage}/{name}; "
+                        f"sha256sum {stage}/{name}",
+                        data=data,
+                        timeout=300,
+                    )
+                ).get(name)
+                if got == sha:
+                    break
+                if attempt == 4:
+                    raise RemoteError(f"{name}: sha256 mismatch after {attempt} uploads")
+                say(f"{name}: sha256 mismatch; resending")
+            seconds = time.monotonic() - tick
+            say(f"  {name} {done}/{len(todo)} ({size / 2**20:.1f} MiB, {seconds:.1f}s)")
+    uploaded = time.monotonic()
+    ssh(
+        session,
+        f"cd {stage}; test $(ls part-* | wc -l) -eq {len(parts)}; "
+        f"cat part-* > ../{digest}.tar.gz; "
+        f"echo '{digest}  ../{digest}.tar.gz' | sha256sum -c --quiet -; "
+        f"mkdir -p {REPO}; tar -xzf ../{digest}.tar.gz -C {REPO}; "
+        f"rm -rf {stage} ../{digest}.tar.gz; touch {marker}",
+        timeout=900,
+        attempts=2,
+    )
+    say(
+        f"{label}: upload {uploaded - started:.1f}s, verify+extract "
+        f"{time.monotonic() - uploaded:.1f}s"
+    )
+
+
+def push_paths(session: str, paths: Sequence[str], label: str) -> None:
+    rels = []
+    for path in paths:
+        resolved = (LOCAL_ROOT / path).resolve()
+        if not resolved.is_relative_to(LOCAL_ROOT):
+            raise SystemExit(f"{path}: must be inside {LOCAL_ROOT}")
+        rels.append(resolved.relative_to(LOCAL_ROOT).as_posix())
+    with tempfile.TemporaryDirectory(prefix="colab-run-") as tmp:
+        archive = Path(tmp) / "bundle.tar.gz"
+        tick = time.monotonic()
+        count = write_archive(LOCAL_ROOT, rels, archive)
+        say(f"{label}: packed {count} files in {time.monotonic() - tick:.1f}s")
+        send_archive(session, archive, label)
+
+
+def pull(session: str, source: str, local_dir: Path) -> Path:
+    """Download ``source`` (file or dir) to ``local_dir/<basename>`` in verified parts."""
+    started = time.monotonic()
+    path = remote_path(source.rstrip("/"))
+    parent, base = path.rsplit("/", 1)
+    stage = f"{XFER}/pull-{hashlib.sha256(path.encode()).hexdigest()[:16]}"
+    listing = ssh_text(
+        session,
+        f"rm -rf {stage}; mkdir -p {stage}; cd {stage}; "
+        f"tar --sort=name -C {shlex.quote(parent)} -cf - {shlex.quote(base)} | gzip -n -1 "
+        f"> archive.tar.gz; split -b {CHUNK_BYTES} -d -a 4 archive.tar.gz part-; "
+        f"sha256sum archive.tar.gz part-*",
+        timeout=900,
+        attempts=2,
+    )
+    rows = parse_sha_listing(listing)
+    digest = rows.pop("archive.tar.gz")
+    local_dir.mkdir(parents=True, exist_ok=True)
+    staging = local_dir / f".colab-pull-{digest[:16]}"
+    staging.mkdir(exist_ok=True)
+    names = sorted(rows)
+    for done, name in enumerate(names, 1):
+        target = staging / name
+        if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == rows[name]:
+            continue
+        for attempt in range(1, 5):
+            data = ssh(session, f"cat {stage}/{name}", timeout=300).stdout
+            if hashlib.sha256(data).hexdigest() == rows[name]:
+                target.write_bytes(data)
+                break
+            if attempt == 4:
+                raise RemoteError(f"{name}: sha256 mismatch after {attempt} downloads")
+            say(f"{name}: sha256 mismatch; refetching")
+        say(f"  {name} {done}/{len(names)}")
+    archive = staging / "archive.tar.gz"
+    whole = hashlib.sha256()
+    with archive.open("wb") as out:
+        for name in names:
+            data = (staging / name).read_bytes()
+            whole.update(data)
+            out.write(data)
+    if whole.hexdigest() != digest:
+        raise RemoteError(f"{source}: archive sha256 mismatch")
+    with tarfile.open(archive) as tar:
+        tar.extractall(local_dir, filter="data")
+    for item in staging.iterdir():
+        item.unlink()
+    staging.rmdir()
+    ssh(session, f"rm -rf {stage}")
+    say(f"pulled {source} -> {local_dir / base} ({time.monotonic() - started:.1f}s)")
+    return local_dir / base
+
+
+# ---------------------------------------------------------------- jobs
+
+
+def job_paths(name: str) -> dict[str, str]:
+    if not re.fullmatch(r"[\w.-]+", name):
+        raise SystemExit("--name must be letters, numbers, _, -, .")
+    return {kind: f"{JOBS}/{name}.{kind}" for kind in ("log", "pid", "exit", "nonce")}
+
+
+def write_job_env(session: str) -> None:
+    body = "".join(f"{key}={shlex.quote(value)}\n" for key, value in wandb_env().items())
+    ssh(
+        session,
+        f"umask 077; mkdir -p {JOBS}; cat > {JOBS}/.env.tmp; mv -f {JOBS}/.env.tmp {JOBS}/.env",
+        data=body.encode(),
+    )
+
+
+def start(session: str, name: str, command: str) -> None:
+    """Launch ``command`` detached (own session, survives ssh drops) in the remote repo dir.
+
+    A job that already succeeded or is still running is kept; a failed or dead one is relaunched.
+    """
+    paths = job_paths(name)
+    previous = status_word(session, name)
+    if previous in ("exit=0", "running"):
+        say(f"job {name} on {session} is {previous}; not relaunching")
+        return
+    if previous != "missing":
+        ssh(session, f"rm -f {paths['pid']} {paths['exit']} {paths['nonce']}")
+    write_job_env(session)
+    capsule = (
+        f"set -a; . {JOBS}/.env; set +a; export PATH={VENV}/bin:$PATH; "
+        f'echo "[colab_run] job={name} start=$(date -u +%FT%TZ)"; '
+        f"bash -euo pipefail -c {shlex.quote(command)}; rc=$?; "
+        f'echo "[colab_run] job={name} exit=$rc seconds=$SECONDS"; '
+        f"echo $rc > {paths['exit']}.tmp; mv {paths['exit']}.tmp {paths['exit']}"
+    )
+    nonce = secrets.token_hex(8)
+    result = ssh(
+        session,
+        f"mkdir -p {JOBS} {REPO}; "
+        f"if [ -e {paths['pid']} ]; then cat {paths['nonce']}; exit {JOB_EXISTS}; fi; "
+        f"echo {nonce} > {paths['nonce']}; cd {REPO}; "
+        f"nohup setsid bash -c {shlex.quote(capsule)} </dev/null >{paths['log']} 2>&1 & "
+        f"echo $! > {paths['pid']}",
+        ok=(0, JOB_EXISTS),
+    )
+    if result.returncode == JOB_EXISTS and result.stdout.decode().strip() != nonce:
+        raise SystemExit(f"job {name} already exists on {session}; use status/wait")
+    say(f"started job {name} on {session}")
+
+
+def state_script(name: str) -> str:
+    paths = job_paths(name)
+    return (
+        f"if [ -e {paths['exit']} ]; then echo exit=$(cat {paths['exit']}); "
+        f"elif [ ! -e {paths['pid']} ]; then echo missing; "
+        f"elif kill -0 $(cat {paths['pid']}) 2>/dev/null; then echo running; "
+        f"else echo died; fi"
+    )
+
+
+def status(session: str, name: str, lines: int) -> str:
+    paths = job_paths(name)
+    out = ssh_text(
+        session, f"{state_script(name)}; tail -n {lines} {paths['log']} 2>/dev/null || true"
+    )
+    state, _, log = out.partition("\n")
+    print(f"state: {state}")
+    sys.stdout.write(log)
+    return state
+
+
+def keepalive_cell(name: str) -> str:
+    """Kernel code that blocks while job ``name`` runs; Colab prunes VMs whose kernel stays idle."""
+    paths = job_paths(name)
+    return (
+        "import os, time\n"
+        f"while os.path.exists({paths['pid']!r}) and not os.path.exists({paths['exit']!r}):\n"
+        "    time.sleep(60)\n"
+        "    print('.', end='', flush=True)\n"
+    )
+
+
+def keep_kernel_busy(session: str, name: str) -> tuple[subprocess.Popen, Path]:
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        prefix=f"colab-keepalive-{session}-{name}-",
+        suffix=".py",
+        delete=False,
+        encoding="utf-8",
+    ) as handle:
+        handle.write(keepalive_cell(name))
+        cell = Path(handle.name)
+    proc = subprocess.Popen(
+        [str(COLAB), "exec", "-s", session, "--timeout", "0", "-f", str(cell)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc, cell
+
+
+def wait(session: str, name: str, interval: float) -> int:
+    """Stream the job log until it exits; survives WebSocket drops. Return the job's exit code.
+
+    While waiting, a kernel cell blocks on the job so Colab sees the session as busy;
+    the cell is resubmitted whenever its client connection ends.
+    """
+    paths = job_paths(name)
+    offset = 0
+    failures = 0
+    window = 1 << 18
+    keeper: subprocess.Popen | None = None
+    keeper_cell: Path | None = None
+    try:
+        while True:
+            if keeper is None or keeper.poll() is not None:
+                if keeper_cell is not None:
+                    keeper_cell.unlink(missing_ok=True)
+                keeper, keeper_cell = keep_kernel_busy(session, name)
+            try:
+                result = ssh_once(
+                    session,
+                    f"{state_script(name)}; "
+                    f"tail -c +{offset + 1} {paths['log']} 2>/dev/null | head -c {window} || true",
+                    timeout=90,
+                )
+                if result.returncode != 0:
+                    raise RemoteError(result.stderr.decode(errors="replace").strip()[-500:])
+            except (subprocess.TimeoutExpired, RemoteError) as exc:
+                failures += 1
+                if failures >= 3 and not session_alive(session):
+                    raise SystemExit(f"session {session} is gone") from exc
+                say(f"poll failed ({failures}); retrying")
+                time.sleep(min(60, 5 * failures))
+                continue
+            failures = 0
+            state, _, chunk = result.stdout.partition(b"\n")
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.flush()
+            offset += len(chunk)
+            text = state.decode().strip()
+            if len(chunk) == window:
+                continue
+            if text.startswith("exit="):
+                return int(text.removeprefix("exit="))
+            if text in {"missing", "died"}:
+                say(f"job {name} is {text}")
+                return 1
+            time.sleep(interval)
+    finally:
+        if keeper is not None and keeper.poll() is None:
+            keeper.terminate()
+        if keeper_cell is not None:
+            keeper_cell.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- session lifecycle
+
+
+def ensure_session(session: str, gpu: str, high_mem: bool) -> None:
+    if session_alive(session):
+        say(f"session {session} is live")
+        return
+    tick = time.monotonic()
+    args = ["new", "-s", session, "--gpu", gpu.upper(), *(["--high-mem"] if high_mem else [])]
+    result = colab(*args, timeout=600, capture=False)
+    if result.returncode != 0 or not session_alive(session):
+        raise SystemExit(f"could not create {session} on {gpu}; try another --gpu")
+    say(f"created {session} ({gpu}) in {time.monotonic() - tick:.1f}s")
+
+
+def setup_script(indexes: Sequence[str]) -> str:
+    """Remote bash that builds /content/venv with the Modal pins and records versions."""
+    candidates = " ".join(indexes)
+    packages = shlex.join(PACKAGES)
+    record = f"""
+import json, platform, subprocess, sys
+import banglatok, torch, transformers
+assert torch.cuda.is_available(), "torch cannot see the GPU"
+torch.ones(8, device="cuda").sum().item()
+smi = subprocess.run(
+    ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+    capture_output=True, text=True, check=True,
+).stdout.strip()
+env = {{
+    "gpu": smi,
+    "nvidia_smi_cuda": sys.argv[2],
+    "torch": torch.__version__,
+    "torch_cuda": torch.version.cuda,
+    "torch_index": sys.argv[1],
+    "transformers": transformers.__version__,
+    "banglatok": banglatok.__version__,
+    "python": platform.python_version(),
+}}
+with open("{ENV_RECORD}.tmp", "w") as out:
+    json.dump(env, out, indent=2)
+print(json.dumps(env))
+"""
+    return f"""
+cuda=$(nvidia-smi | grep -o 'CUDA Version: [0-9.]*' | cut -d' ' -f3)
+nvidia-smi
+command -v uv >/dev/null || python3 -m pip install -q uv
+uv venv --allow-existing --python {PYTHON} {VENV}
+picked=""
+for idx in {candidates}; do
+  if uv pip install --python {VENV}/bin/python {TORCH} --index-url {TORCH_INDEX.format("$idx")} \\
+     && {VENV}/bin/python -c 'import torch; torch.ones(1, device="cuda")'; then
+    picked=$idx; break
+  fi
+  echo "torch build $idx unusable on this driver; trying the next one"
+done
+test -n "$picked"
+uv pip install --python {VENV}/bin/python {packages}
+{VENV}/bin/python - "$picked" "$cuda" <<'PY'
+{record.strip()}
+PY
+{VENV}/bin/python scripts/verify_tokenizer.py
+mv -f {ENV_RECORD}.tmp {ENV_RECORD}
+"""
+
+
+def install_env(session: str) -> None:
+    record = ssh_text(session, f"cat {ENV_RECORD} 2>/dev/null || true").strip()
+    if record:
+        say(f"environment already installed: {' '.join(record.split())}")
+        return
+    indexes = torch_indexes(parse_cuda_version(ssh_text(session, "nvidia-smi")))
+    if not indexes:
+        raise SystemExit("driver too old for any torch 2.14.1 CUDA build")
+    say(f"driver supports torch builds {indexes}; installing {VENV}")
+    # No env record means a finished setup job did not complete the install; rerun it.
+    if status_word(session, SETUP_JOB) == "exit=0":
+        paths = job_paths(SETUP_JOB)
+        ssh(session, f"rm -f {paths['pid']} {paths['exit']} {paths['nonce']}")
+    start(session, SETUP_JOB, setup_script(indexes))
+    tick = time.monotonic()
+    code = wait(session, SETUP_JOB, interval=10)
+    if code:
+        raise SystemExit(f"environment install failed (exit {code})")
+    say(f"environment installed in {time.monotonic() - tick:.1f}s")
+
+
+def status_word(session: str, name: str) -> str:
+    return ssh_text(session, state_script(name)).strip()
+
+
+def bundle_paths() -> list[str]:
+    return [*BUNDLE, *(rel for rel in OPTIONAL_BUNDLE if (LOCAL_ROOT / rel).exists())]
+
+
+def up(session: str, gpu: str, high_mem: bool) -> None:
+    started = time.monotonic()
+    ensure_session(session, gpu, high_mem)
+    push_paths(session, bundle_paths(), "bundle")
+    install_env(session)
+    say(f"session {session} ready in {time.monotonic() - started:.1f}s")
+
+
+def down(session: str) -> None:
+    if session_alive(session):
+        colab("stop", "-s", session, timeout=120, capture=False)
+    if session_alive(session):
+        raise SystemExit(f"{session} is still listed by `colab sessions`")
+    say(f"stopped {session}")
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name: str, help_text: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--session", required=True)
+        return sub
+
+    sub = command("up", "create the session, push the bundle, install the pinned env")
+    sub.add_argument("--gpu", choices=GPUS, required=True)
+    sub.add_argument("--high-mem", action="store_true")
+    sub = command("push", "push repo files/dirs in verified chunks")
+    sub.add_argument("paths", nargs="+")
+    sub = command("start", "run a command detached in the remote repo dir")
+    sub.add_argument("--name", required=True)
+    sub.add_argument("--cmd", required=True)
+    for name, text in (("status", "job state and log tail"), ("tail", "job log tail")):
+        sub = command(name, text)
+        sub.add_argument("--name", required=True)
+        sub.add_argument("-n", "--lines", type=int, default=40 if name == "status" else 100)
+    sub = command("wait", "follow a job until it exits; exits with its status")
+    sub.add_argument("--name", required=True)
+    sub.add_argument("--interval", type=float, default=30.0)
+    sub = command("pull", "download a remote file/dir into LOCAL_DIR")
+    sub.add_argument("remote_path")
+    sub.add_argument("local_dir", type=Path)
+    command("down", "stop the session")
+    args = parser.parse_args(argv)
+
+    if args.command == "up":
+        up(args.session, args.gpu, args.high_mem)
+    elif args.command == "push":
+        push_paths(args.session, args.paths, "push")
+    elif args.command == "start":
+        start(args.session, args.name, args.cmd)
+    elif args.command == "status":
+        status(args.session, args.name, args.lines)
+    elif args.command == "tail":
+        log = job_paths(args.name)["log"]
+        sys.stdout.write(ssh_text(args.session, f"tail -n {args.lines} {log} 2>&1 || true"))
+    elif args.command == "wait":
+        raise SystemExit(wait(args.session, args.name, args.interval))
+    elif args.command == "pull":
+        pull(args.session, args.remote_path, args.local_dir)
+    elif args.command == "down":
+        down(args.session)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
