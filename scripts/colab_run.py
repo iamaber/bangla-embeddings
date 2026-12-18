@@ -1,34 +1,4 @@
-"""Run repo commands on a Google Colab GPU VM; the Colab counterpart of ``modal_run.py``.
-
-Transport is ``colab ssh -s SESSION -- CMD`` (short calls, retried on drops). Files move as a
-deterministic ``.tar.gz`` split into 7.5 MiB parts, each verified by sha256 on arrival; the whole
-archive is verified again before extraction. On the VM the repo lives at
-/content/bangla-embeddings (``data``, ``checkpoints``, ``outputs`` mirror the local repo), the
-environment at /content/venv (same pins as the Modal image), HF_HOME=/content/hf, and jobs write
-/content/jobs/JOB.{log,pid,exit}.
-
-Bring a session up (create, push the eval/training bundle, install the pinned env; idempotent)::
-
-    python scripts/colab_run.py up --session bnc-1 --gpu l4
-
-Push extra files or directories (paths relative to the repo root)::
-
-    python scripts/colab_run.py push --session bnc-1 checkpoints/student-x
-
-Run a command detached in the repo dir with W&B env set, then follow it::
-
-    python scripts/colab_run.py start --session bnc-1 --name eval-x --cmd 'python -m \\
-        scripts.benchmark_suite --suite full --model checkpoints/student-x --pooling mean \\
-        --query-prefix "query: " --passage-prefix "passage: " --device cuda --dtype bf16 \\
-        --max-length 512 --batch-size 256 --tag x --wandb-project bangla-embeddings'
-    python scripts/colab_run.py wait --session bnc-1 --name eval-x
-    python scripts/colab_run.py status --session bnc-1 --name eval-x
-
-Pull results back (lands at LOCAL_DIR/<basename>), then stop the VM::
-
-    python scripts/colab_run.py pull --session bnc-1 outputs/benchmarks/x.json outputs/benchmarks
-    python scripts/colab_run.py down --session bnc-1
-"""
+"""Run repo commands on a Google Colab GPU VM."""
 
 from __future__ import annotations
 
@@ -50,20 +20,15 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from urllib.parse import urlparse
 
-COLAB = Path.home() / ".local" / "bin" / "colab"
 LOCAL_ROOT = Path(__file__).resolve().parent.parent
-REPO = "/content/bangla-embeddings"
-XFER = "/content/xfer"
-JOBS = "/content/jobs"
-VENV = "/content/venv"
-HF_HOME = "/content/hf"
-ENV_RECORD = "/content/env.json"
-SETUP_JOB = "_setup"
-CHUNK_BYTES = 7_864_320  # 7.5 MiB: `colab` transfers stay reliable below ~8 MiB.
-GPUS = ("h100", "a100", "g4", "l4", "t4")
+if str(LOCAL_ROOT) not in sys.path:
+    sys.path.insert(0, str(LOCAL_ROOT))
 
-# Same pins as the Modal image in scripts/modal_run.py.
-PYTHON = "3.12"
+from scripts.benchmark_suite import SUITES  # noqa: E402
+from scripts.check_leakage import PAIR_EVAL_SOURCES, RETRIEVAL_EVAL_SOURCES  # noqa: E402
+
+COLAB = Path.home() / ".local" / "bin" / "colab"
+PYTHON_VERSION = "3.12"
 TORCH = "torch==2.14.1"
 TORCH_INDEX = "https://download.pytorch.org/whl/{}"
 PACKAGES = (
@@ -76,8 +41,27 @@ PACKAGES = (
     "wandb",
     "huggingface_hub",
 )
-# Torch CUDA builds, newest first, with the driver CUDA major version each needs (CUDA minor
-# version compatibility lets any 12.x driver run cu12x wheels; setup verifies a GPU op anyway).
+REPO = "/content/bangla-embeddings"
+XFER = "/content/xfer"
+JOBS = "/content/jobs"
+VENV = "/content/venv"
+HF_HOME = "/content/hf"
+ENV_RECORD = "/content/env.json"
+SETUP_JOB = "_setup"
+CHUNK_BYTES = 15 * 2**19
+GPUS = ("h100", "a100", "g4", "l4", "t4")
+
+EVAL_SOURCES = tuple(
+    dict.fromkeys(
+        [
+            *(spec.source for spec in SUITES["full"]),
+            *RETRIEVAL_EVAL_SOURCES,
+            *PAIR_EVAL_SOURCES,
+        ]
+    )
+)
+# Torch CUDA builds, newest first, with the driver CUDA major version each needs. CUDA minor
+# version compatibility lets any 12.x driver run cu12x wheels. Setup still verifies a GPU op.
 TORCH_BUILDS = (("cu130", 13), ("cu129", 12), ("cu128", 12), ("cu126", 12))
 
 BUNDLE = (
@@ -88,16 +72,8 @@ BUNDLE = (
     "scripts",
     "data/eval_synthetic",
     "data/prepared/hillclimb-modal-03",
-    # Read by `benchmark_suite --suite full`: data/sources/<source> and the WANDS holdout.
     "data/sources/miracl-bn-corpus",
-    "data/sources/miracl-bn-dev",
-    "data/sources/belebele-bn",
-    "data/sources/indicqa-bn-eval",
-    "data/sources/banglatlit-bn-test",
-    "data/sources/dakshina-bn-test",
-    "data/sources/wands-en",
-    # Read by the leakage check in `hillclimb.sh train` (check_leakage.RETRIEVAL_EVAL_SOURCES).
-    "data/sources/mrtydi-bn-test",
+    *(f"data/sources/{source}" for source in EVAL_SOURCES),
 )
 OPTIONAL_BUNDLE = ("data/prepared/wands_split",)
 SKIPPED_NAMES = frozenset({"__pycache__", ".DS_Store", ".pytest_cache", ".ruff_cache"})
@@ -120,11 +96,7 @@ def say(message: str) -> None:
     print(f"[colab_run {time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
-# ---------------------------------------------------------------- pure helpers
-
-
 def torch_indexes(cuda_version: tuple[int, int]) -> list[str]:
-    """Torch wheel indexes the driver can run, preferring the Modal image's cu130 build."""
     return [name for name, major in TORCH_BUILDS if cuda_version[0] >= major]
 
 
@@ -136,7 +108,6 @@ def parse_cuda_version(nvidia_smi: str) -> tuple[int, int]:
 
 
 def iter_files(root: Path, paths: Sequence[str]) -> Iterator[str]:
-    """Repo-relative POSIX paths of every file under ``paths``, sorted, caches skipped."""
     found: set[str] = set()
     for rel in paths:
         path = root / rel
@@ -154,7 +125,6 @@ def iter_files(root: Path, paths: Sequence[str]) -> Iterator[str]:
 
 
 def write_archive(root: Path, paths: Sequence[str], dest: Path) -> int:
-    """Write a byte-reproducible tar.gz of ``paths`` (fixed mtimes/owners); return file count."""
     count = 0
     with (
         dest.open("wb") as raw,
@@ -174,7 +144,6 @@ def write_archive(root: Path, paths: Sequence[str], dest: Path) -> int:
 
 
 def plan_parts(archive: Path) -> tuple[str, list[tuple[str, int, int, str]]]:
-    """Archive sha256 and its parts as (name, offset, size, sha256)."""
     whole = hashlib.sha256()
     parts = []
     with archive.open("rb") as stream:
@@ -189,7 +158,6 @@ def plan_parts(archive: Path) -> tuple[str, list[tuple[str, int, int, str]]]:
 
 
 def parse_sha_listing(text: str) -> dict[str, str]:
-    """``sha256sum`` output -> {basename: digest}."""
     rows = {}
     for line in text.splitlines():
         fields = line.split(maxsplit=1)
@@ -205,7 +173,6 @@ def remote_path(path: str) -> str:
 def wandb_env(
     netrc_path: Path | None = None, *, environ: dict[str, str] | None = None
 ) -> dict[str, str]:
-    """Job environment, forwarding optional W&B and Hugging Face credentials (never printed)."""
     source_env = os.environ if environ is None else environ
     env = dict(JOB_ENV)
     for key in ("WANDB_BASE_URL", "WANDB_ENTITY", "WANDB_PROJECT", "WANDB_API_KEY"):
@@ -226,9 +193,6 @@ def wandb_env(
         if token.is_file() and token.read_text().strip():
             env["HF_TOKEN"] = token.read_text().strip()
     return env
-
-
-# ---------------------------------------------------------------- colab transport
 
 
 def colab(*args: str, timeout: float = 120, capture: bool = True) -> subprocess.CompletedProcess:
@@ -258,7 +222,7 @@ def ssh_once(
     )
 
 
-def ssh(
+def ssh_idempotent(
     session: str,
     script: str,
     *,
@@ -267,7 +231,6 @@ def ssh(
     attempts: int = 4,
     ok: Sequence[int] = (0,),
 ) -> subprocess.CompletedProcess:
-    """Run an idempotent remote bash script; retry WebSocket drops and timeouts."""
     for attempt in range(1, attempts + 1):
         try:
             result = ssh_once(session, script, data=data, timeout=timeout)
@@ -286,14 +249,10 @@ def ssh(
 
 
 def ssh_text(session: str, script: str, **kwargs) -> str:
-    return ssh(session, script, **kwargs).stdout.decode()
-
-
-# ---------------------------------------------------------------- transfers
+    return ssh_idempotent(session, script, **kwargs).stdout.decode()
 
 
 def send_archive(session: str, archive: Path, label: str) -> None:
-    """Upload ``archive`` in verified parts and extract it into the remote repo (idempotent)."""
     started = time.monotonic()
     digest, parts = plan_parts(archive)
     stage = f"{XFER}/{digest}"
@@ -336,7 +295,7 @@ def send_archive(session: str, archive: Path, label: str) -> None:
             seconds = time.monotonic() - tick
             say(f"  {name} {done}/{len(todo)} ({size / 2**20:.1f} MiB, {seconds:.1f}s)")
     uploaded = time.monotonic()
-    ssh(
+    ssh_idempotent(
         session,
         f"cd {stage}; test $(ls part-* | wc -l) -eq {len(parts)}; "
         f"cat part-* > ../{digest}.tar.gz; "
@@ -368,7 +327,6 @@ def push_paths(session: str, paths: Sequence[str], label: str) -> None:
 
 
 def pull(session: str, source: str, local_dir: Path) -> Path:
-    """Download ``source`` (file or dir) to ``local_dir/<basename>`` in verified parts."""
     started = time.monotonic()
     path = remote_path(source.rstrip("/"))
     parent, base = path.rsplit("/", 1)
@@ -393,7 +351,7 @@ def pull(session: str, source: str, local_dir: Path) -> Path:
         if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == rows[name]:
             continue
         for attempt in range(1, 5):
-            data = ssh(session, f"cat {stage}/{name}", timeout=300).stdout
+            data = ssh_idempotent(session, f"cat {stage}/{name}", timeout=300).stdout
             if hashlib.sha256(data).hexdigest() == rows[name]:
                 target.write_bytes(data)
                 break
@@ -415,12 +373,9 @@ def pull(session: str, source: str, local_dir: Path) -> Path:
     for item in staging.iterdir():
         item.unlink()
     staging.rmdir()
-    ssh(session, f"rm -rf {stage}")
+    ssh_idempotent(session, f"rm -rf {stage}")
     say(f"pulled {source} -> {local_dir / base} ({time.monotonic() - started:.1f}s)")
     return local_dir / base
-
-
-# ---------------------------------------------------------------- jobs
 
 
 def job_paths(name: str) -> dict[str, str]:
@@ -431,25 +386,21 @@ def job_paths(name: str) -> dict[str, str]:
 
 def write_job_env(session: str) -> None:
     body = "".join(f"{key}={shlex.quote(value)}\n" for key, value in wandb_env().items())
-    ssh(
+    ssh_idempotent(
         session,
         f"umask 077; mkdir -p {JOBS}; cat > {JOBS}/.env.tmp; mv -f {JOBS}/.env.tmp {JOBS}/.env",
         data=body.encode(),
     )
 
 
-def start(session: str, name: str, command: str) -> None:
-    """Launch ``command`` detached (own session, survives ssh drops) in the remote repo dir.
-
-    A job that already succeeded or is still running is kept; a failed or dead one is relaunched.
-    """
+def start(session: str, name: str, command: str, *, restart: bool = False) -> None:
     paths = job_paths(name)
     previous = status_word(session, name)
-    if previous in ("exit=0", "running"):
+    if previous == "running" or (previous == "exit=0" and not restart):
         say(f"job {name} on {session} is {previous}; not relaunching")
         return
     if previous != "missing":
-        ssh(session, f"rm -f {paths['pid']} {paths['exit']} {paths['nonce']}")
+        ssh_idempotent(session, f"rm -f {paths['pid']} {paths['exit']} {paths['nonce']}")
     write_job_env(session)
     capsule = (
         f"set -a; . {JOBS}/.env; set +a; export PATH={VENV}/bin:$PATH; "
@@ -459,7 +410,7 @@ def start(session: str, name: str, command: str) -> None:
         f"echo $rc > {paths['exit']}.tmp; mv {paths['exit']}.tmp {paths['exit']}"
     )
     nonce = secrets.token_hex(8)
-    result = ssh(
+    result = ssh_idempotent(
         session,
         f"mkdir -p {JOBS} {REPO}; "
         f"if [ -e {paths['pid']} ]; then cat {paths['nonce']}; exit {JOB_EXISTS}; fi; "
@@ -525,11 +476,6 @@ def keep_kernel_busy(session: str, name: str) -> tuple[subprocess.Popen, Path]:
 
 
 def wait(session: str, name: str, interval: float) -> int:
-    """Stream the job log until it exits; survives WebSocket drops. Return the job's exit code.
-
-    While waiting, a kernel cell blocks on the job so Colab sees the session as busy;
-    the cell is resubmitted whenever its client connection ends.
-    """
     paths = job_paths(name)
     offset = 0
     failures = 0
@@ -579,9 +525,6 @@ def wait(session: str, name: str, interval: float) -> int:
             keeper_cell.unlink(missing_ok=True)
 
 
-# ---------------------------------------------------------------- session lifecycle
-
-
 def ensure_session(session: str, gpu: str, high_mem: bool) -> None:
     if session_alive(session):
         say(f"session {session} is live")
@@ -595,7 +538,6 @@ def ensure_session(session: str, gpu: str, high_mem: bool) -> None:
 
 
 def setup_script(indexes: Sequence[str]) -> str:
-    """Remote bash that builds /content/venv with the Modal pins and records versions."""
     candidates = " ".join(indexes)
     packages = shlex.join(PACKAGES)
     record = f"""
@@ -625,7 +567,7 @@ print(json.dumps(env))
 cuda=$(nvidia-smi | grep -o 'CUDA Version: [0-9.]*' | cut -d' ' -f3)
 nvidia-smi
 command -v uv >/dev/null || python3 -m pip install -q uv
-uv venv --allow-existing --python {PYTHON} {VENV}
+uv venv --allow-existing --python {PYTHON_VERSION} {VENV}
 picked=""
 for idx in {candidates}; do
   if uv pip install --python {VENV}/bin/python {TORCH} --index-url {TORCH_INDEX.format("$idx")} \\
@@ -653,11 +595,7 @@ def install_env(session: str) -> None:
     if not indexes:
         raise SystemExit("driver too old for any torch 2.14.1 CUDA build")
     say(f"driver supports torch builds {indexes}; installing {VENV}")
-    # No env record means a finished setup job did not complete the install; rerun it.
-    if status_word(session, SETUP_JOB) == "exit=0":
-        paths = job_paths(SETUP_JOB)
-        ssh(session, f"rm -f {paths['pid']} {paths['exit']} {paths['nonce']}")
-    start(session, SETUP_JOB, setup_script(indexes))
+    start(session, SETUP_JOB, setup_script(indexes), restart=True)
     tick = time.monotonic()
     code = wait(session, SETUP_JOB, interval=10)
     if code:
@@ -687,9 +625,6 @@ def down(session: str) -> None:
     if session_alive(session):
         raise SystemExit(f"{session} is still listed by `colab sessions`")
     say(f"stopped {session}")
-
-
-# ---------------------------------------------------------------- CLI
 
 
 def main(argv: list[str] | None = None) -> None:

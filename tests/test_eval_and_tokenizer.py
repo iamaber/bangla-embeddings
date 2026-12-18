@@ -1,5 +1,3 @@
-"""Check the installed tokenizer and exercise retrieval without model downloads."""
-
 from __future__ import annotations
 
 import hashlib
@@ -347,6 +345,7 @@ def _encoder_stats(device: str, dtype: str, max_length: int) -> EncoderStats:
     }
 
 
+@pytest.mark.usefixtures("block_wandb_import")
 def test_benchmark_suite_reports_and_compares(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -383,7 +382,6 @@ def test_benchmark_suite_reports_and_compares(
 
     monkeypatch.setattr(benchmark_suite, "load_dataset", load)
     monkeypatch.setattr(benchmark_suite, "load_encoder", load_encoder_stub)
-    monkeypatch.setitem(sys.modules, "wandb", None)  # no --wandb-project: never imported
     common = ["--query-prefix", "", "--passage-prefix", "", "--output-dir", str(tmp_path)]
     fast_path, full_path = tmp_path / "fast-run.json", tmp_path / "full-run.json"
     benchmark_suite.main([*common, "--suite", "fast", "--tag", "fast-run"])

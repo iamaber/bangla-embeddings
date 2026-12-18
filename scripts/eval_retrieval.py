@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 from time import perf_counter
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 import numpy as np
 
@@ -65,7 +68,6 @@ def _jsonl(path: Path) -> Iterator[dict]:
 def load_dataset(
     source: str, query_file: str | Path | None = None, *, sources_root: Path = DATA_SOURCES
 ) -> RetrievalDataset:
-    """Load staged data; a query override may be absolute or relative to the source."""
     source_dir = (sources_root / source).resolve()
     if not source_dir.is_relative_to(sources_root.resolve()):
         raise ValueError(f"Source escapes {sources_root}: {source}")
@@ -111,7 +113,6 @@ def load_dataset(
 
 
 def top_indices(scores: np.ndarray, k: int) -> np.ndarray:
-    """Select scores descending, breaking ties by the lower input index."""
     split = scores.size - k
     if split <= 0:
         return np.argsort(-scores, kind="stable")
@@ -133,7 +134,6 @@ def chunked_top_k(
     chunk_size: int = 16_384,
     query_chunk_size: int = 128,
 ) -> np.ndarray:
-    """Return top document indices by dot product without a full score matrix."""
     if k < 1 or chunk_size < 1 or query_chunk_size < 1:
         raise ValueError("k and chunk sizes must be positive")
     k = min(k, len(documents))
@@ -169,7 +169,6 @@ def encode_documents(
     passage_prefix: str = DEFAULT_PASSAGE_PREFIX,
     batch_size: int = 16,
 ) -> tuple[list[str], np.ndarray, float]:
-    """Encode a document mapping once in length-sorted batches."""
     doc_ids = list(documents)
     if not doc_ids:
         probe = embed([passage_prefix])
@@ -208,7 +207,6 @@ def evaluate_dataset(
     chunk_size: int = 16_384,
     precomputed_docs: tuple[list[str], np.ndarray, float] | None = None,
 ) -> dict[str, float | int]:
-    """Evaluate retrieval with normalized vectors; count all encodes as work."""
     if candidate_mode == "full":
         documents = dataset.documents
     elif candidate_mode == "judged":
@@ -253,7 +251,6 @@ def evaluate_dataset(
     }
     scores = evaluate_rankings(rankings, dataset.qrels)
 
-    # Measure warmed single-query retrieval against the precomputed document index.
     def run_single(idx: int) -> None:
         vector = embed([query_prefix + dataset.queries[query_ids[idx]]])
         next(search(vector, idx))
@@ -325,7 +322,9 @@ def load_encoder(
     else:
         directory = Path(hf_hub_download(model_name, "config.json")).parent
         revision = directory.name
-    tokenizer = AutoTokenizer.from_pretrained(model_name, revision=revision)
+    tokenizer = cast(
+        "PreTrainedTokenizerBase", AutoTokenizer.from_pretrained(model_name, revision=revision)
+    )
     config = AutoConfig.from_pretrained(model_name, revision=revision)
     model_kwargs: dict[str, Any] = {}
     if config.model_type in {"bert", "roberta", "xlm-roberta"}:

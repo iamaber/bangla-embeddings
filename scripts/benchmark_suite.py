@@ -97,7 +97,6 @@ def _row(label: str, values: Sequence[Any]) -> str:
 
 
 def _summary_rows(reports: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, list[Any]]]:
-    """Split a summary row by suite when reports aggregate different benchmarks."""
     for key in SUMMARY_KEYS:
         protocols: dict[tuple[str, ...], list[int]] = {}
         for index, report in enumerate(reports):
@@ -130,7 +129,6 @@ def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
 
 
 def log_wandb(report: Mapping[str, Any], *, project: str, group: str | None) -> str | None:
-    """Log one suite report as a W&B eval run named by its tag; return the run URL."""
     import wandb
 
     metrics = {

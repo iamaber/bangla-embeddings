@@ -1,5 +1,3 @@
-"""Tests for the Colab harness's pure transfer and environment-selection logic."""
-
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +22,6 @@ def test_archive_is_reproducible_and_round_trips(tmp_path: Path) -> None:
     _tree(root)
     first, second = tmp_path / "one.tar.gz", tmp_path / "two.tar.gz"
     assert colab_run.write_archive(root, ["pkg", "top.txt"], first) == 3
-    # Touching files must not change the bytes, or rerunning `up` would re-upload every part.
     for path in (root / "pkg" / "a.py", root / "top.txt"):
         path.touch()
     colab_run.write_archive(root, ["top.txt", "pkg"], second)
@@ -59,7 +56,7 @@ def test_parts_cover_archive_and_resume_skips_verified(
 
     listing = (
         f"{parts[0][3]}  /content/xfer/x/part-0000\n"
-        f"{'0' * 64}  /content/xfer/x/part-0001\n"  # corrupt part on the VM
+        f"{'0' * 64}  /content/xfer/x/part-0001\n"
         "sha256sum: part-0002: No such file or directory\n"
     )
     have = colab_run.parse_sha_listing(listing)
