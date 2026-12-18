@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -24,6 +25,17 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
 from scripts.metrics import evaluate_rankings  # noqa: E402
+from src.bangla_embeddings.hybrid import (  # noqa: E402
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
+    BM25Index,
+    chunked_hybrid_top_k,
+    corpus_has_bengali_script,
+    fuse_scores,
+    is_cross_script_banglish,
+    top_indices,
+    validate_bm25_params,
+)
 
 DEFAULT_MODEL = str(REPO_ROOT / "models" / "bangla-embed-28k-compact")
 DEFAULT_QUERY_PREFIX = "query: "
@@ -112,20 +124,6 @@ def load_dataset(
     return RetrievalDataset(documents, queries, qrels, provenance)
 
 
-def top_indices(scores: np.ndarray, k: int) -> np.ndarray:
-    split = scores.size - k
-    if split <= 0:
-        return np.argsort(-scores, kind="stable")
-    partition = np.argpartition(scores, (split - 1, split))
-    selected = partition[split:]
-    cutoff = scores[selected[0]]
-    if scores[partition[split - 1]] == cutoff:
-        above = selected[scores[selected] > cutoff]
-        tied = np.flatnonzero(scores == cutoff)[: k - above.size]
-        selected = np.concatenate((above, tied))
-    return selected[np.lexsort((selected, -scores[selected]))]
-
-
 def chunked_top_k(
     queries: np.ndarray,
     documents: np.ndarray,
@@ -206,7 +204,13 @@ def evaluate_dataset(
     batch_size: int = 16,
     chunk_size: int = 16_384,
     precomputed_docs: tuple[list[str], np.ndarray, float] | None = None,
-) -> dict[str, float | int]:
+    bm25_weight: float = 0.0,
+    bm25_k1: float = DEFAULT_BM25_K1,
+    bm25_b: float = DEFAULT_BM25_B,
+    bm25_script_gate: bool = True,
+    precomputed_bm25: BM25Index | None = None,
+) -> dict[str, float | int | bool]:
+    validate_bm25_params(weight=bm25_weight, k1=bm25_k1, b=bm25_b)
     if candidate_mode == "full":
         documents = dataset.documents
     elif candidate_mode == "judged":
@@ -230,6 +234,7 @@ def evaluate_dataset(
         docs_per_second = 0.0
         encoded_docs = 0
     query_ids = list(dataset.queries)
+    query_texts = [dataset.queries[qid] for qid in query_ids]
     if candidate_mode == "judged":
         doc_index = {did: idx for idx, did in enumerate(doc_ids)}
         candidates = [
@@ -237,13 +242,68 @@ def evaluate_dataset(
             for qid in query_ids
         ]
 
+    bm25_index: BM25Index | None = None
+    bm25_gated: list[bool] = [False] * len(query_ids)
+    bm25_gated_queries = 0
+    if bm25_weight > 0.0 and doc_ids:
+        if precomputed_bm25 is not None:
+            if precomputed_bm25.num_docs != len(doc_ids):
+                raise ValueError(
+                    f"precomputed_bm25 has {precomputed_bm25.num_docs} docs, "
+                    f"expected {len(doc_ids)}"
+                )
+            if precomputed_bm25.k1 != bm25_k1 or precomputed_bm25.b != bm25_b:
+                raise ValueError(
+                    f"precomputed_bm25 params (k1={precomputed_bm25.k1}, b={precomputed_bm25.b}) "
+                    f"do not match requested (k1={bm25_k1}, b={bm25_b})"
+                )
+            corpus_has_bn = precomputed_bm25.corpus_has_bengali
+        else:
+            corpus_has_bn = corpus_has_bengali_script(dataset.documents[did] for did in doc_ids)
+        if bm25_script_gate:
+            bm25_gated = [is_cross_script_banglish(text, corpus_has_bn) for text in query_texts]
+            bm25_gated_queries = sum(bm25_gated)
+        if bm25_gated_queries < len(query_ids):
+            bm25_index = (
+                precomputed_bm25
+                if precomputed_bm25 is not None
+                else BM25Index(
+                    [dataset.documents[did] for did in doc_ids],
+                    k1=bm25_k1,
+                    b=bm25_b,
+                )
+            )
+
     def search(embeddings: np.ndarray, query_offset: int = 0) -> Iterator[np.ndarray]:
         if candidate_mode == "full":
-            yield from chunked_top_k(embeddings, vectors, chunk_size=chunk_size)
+            if bm25_index is not None:
+                end = query_offset + len(embeddings)
+                yield from chunked_hybrid_top_k(
+                    embeddings,
+                    vectors,
+                    query_texts[query_offset:end],
+                    bm25_index,
+                    bm25_weight=bm25_weight,
+                    gated=bm25_gated[query_offset:end],
+                    chunk_size=chunk_size,
+                )
+            else:
+                yield from chunked_top_k(embeddings, vectors, chunk_size=chunk_size)
         else:
             for i, query in enumerate(embeddings, query_offset):
                 indices = candidates[i]
-                yield indices[top_indices(vectors[indices] @ query, 10)]
+                dense_scores = vectors[indices] @ query
+                if bm25_index is not None and not bm25_gated[i]:
+                    bm25_scores = bm25_index.score_candidates(query_texts[i], indices)
+                    combined = fuse_scores(
+                        dense_scores,
+                        bm25_scores,
+                        bm25_weight=bm25_weight,
+                        gated=False,
+                    )
+                else:
+                    combined = dense_scores
+                yield indices[top_indices(combined, 10)]
 
     rankings = {
         qid: [doc_ids[idx] for idx in indices]
@@ -271,6 +331,11 @@ def evaluate_dataset(
         "queries_per_second": queries_per_second,
         "single_query_p50_ms": float(p50),
         "single_query_p95_ms": float(p95),
+        "bm25_weight": float(bm25_weight),
+        "bm25_k1": float(bm25_k1),
+        "bm25_b": float(bm25_b),
+        "bm25_script_gate": bool(bm25_script_gate),
+        "bm25_gated_queries": int(bm25_gated_queries),
     }
 
 
@@ -372,11 +437,43 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _non_negative_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise argparse.ArgumentTypeError("must be finite and >= 0")
+    return number
+
+
+def _unit_interval_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be finite and in [0, 1]")
+    return number
+
+
 def add_encoder_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-length", type=_positive_int, default=512)
     parser.add_argument("--batch-size", type=_positive_int, default=16)
     parser.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:N")
     parser.add_argument("--dtype", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
+
+
+def add_hybrid_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--bm25-weight",
+        type=_non_negative_float,
+        default=0.0,
+        help="linear BM25 fusion weight (0 disables BM25)",
+    )
+    parser.add_argument("--bm25-k1", type=_non_negative_float, default=DEFAULT_BM25_K1)
+    parser.add_argument("--bm25-b", type=_unit_interval_float, default=DEFAULT_BM25_B)
+    parser.add_argument(
+        "--no-bm25-script-gate",
+        dest="bm25_script_gate",
+        action="store_false",
+        default=True,
+        help="disable script gating of non-Bengali queries on Bengali corpora",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -388,13 +485,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--query-prefix", default=DEFAULT_QUERY_PREFIX)
     parser.add_argument("--passage-prefix", default=DEFAULT_PASSAGE_PREFIX)
     add_encoder_arguments(parser)
+    add_hybrid_arguments(parser)
     parser.add_argument("--candidate-mode", choices=("full", "judged"), default="full")
     parser.add_argument("--name", help="report filename stem")
     args = parser.parse_args(argv)
     args.model, model_label = resolve_model_selection(args.model)
-    default_name = "__".join(
-        (model_label, args.source, Path(args.query_file or "queries").stem, args.candidate_mode)
-    )
+    name_parts = [
+        model_label,
+        args.source,
+        Path(args.query_file or "queries").stem,
+        args.candidate_mode,
+    ]
+    if args.bm25_weight > 0.0:
+        suffix = f"bm25w{args.bm25_weight:g}"
+        if not args.bm25_script_gate:
+            suffix += "_nogate"
+        name_parts.append(suffix)
+    default_name = "__".join(name_parts)
     name = args.name if args.name is not None else re.sub(r"[^\w.-]+", "-", default_name)
     if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
         parser.error("--name must be a filename stem (letters, numbers, _, -, .)")
@@ -414,6 +521,10 @@ def main(argv: list[str] | None = None) -> None:
         query_prefix=args.query_prefix,
         passage_prefix=args.passage_prefix,
         batch_size=args.batch_size,
+        bm25_weight=args.bm25_weight,
+        bm25_k1=args.bm25_k1,
+        bm25_b=args.bm25_b,
+        bm25_script_gate=args.bm25_script_gate,
     )
     path = OUTPUT_DIR / f"{name}.json"
     write_manifest(
@@ -435,6 +546,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"| {label} | {scores[key]:.4f} |")
     scored, skipped = scores["num_queries"], scores["num_skipped_no_positive"]
     print(f"| Queries scored / skipped | {scored} / {skipped} |")
+    if args.bm25_weight > 0.0:
+        gate_label = "on" if args.bm25_script_gate else "off"
+        print(
+            f"| BM25 (w / k1 / b / gate / gated) | "
+            f"{args.bm25_weight:g} / {args.bm25_k1:g} / {args.bm25_b:g} / "
+            f"{gate_label} / {scores['bm25_gated_queries']} |"
+        )
     print(f"| Errors / work items (text encodes) | {scores['errors']} / {scores['work_items']} |")
     total, embedding = model_stats["total_params"], model_stats["embedding_params"]
     print(f"| Params total / embedding | {total:,} / {embedding:,} |")

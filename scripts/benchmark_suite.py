@@ -23,11 +23,17 @@ from scripts.eval_retrieval import (  # noqa: E402
     DEFAULT_QUERY_PREFIX,
     POOLING_CHOICES,
     add_encoder_arguments,
+    add_hybrid_arguments,
     encode_documents,
     evaluate_dataset,
     load_dataset,
     load_encoder,
     resolve_model_selection,
+)
+from src.bangla_embeddings.hybrid import (  # noqa: E402
+    BM25Index,
+    corpus_has_bengali_script,
+    is_cross_script_banglish,
 )
 
 OUTPUT_DIR = REPO_ROOT / "outputs" / "benchmarks"
@@ -117,6 +123,11 @@ def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
     lines = ["## Summary", "", *_table("Metric", reports)]
     lines += [_row(label, values) for label, values in _summary_rows(reports)]
     lines += [_row(name, [report[name] for report in reports]) for name in COUNTERS]
+    if any(report.get("bm25_weight", 0.0) > 0.0 for report in reports):
+        lines.append(_row("bm25_weight", [report.get("bm25_weight", 0.0) for report in reports]))
+        lines.append(
+            _row("bm25_gated_queries", [report.get("bm25_gated_queries", 0) for report in reports])
+        )
     keys = dict.fromkeys(key for report in reports for key in report["benchmarks"])
     for metric, title in METRICS:
         lines += ["", f"## {title}", "", *_table("Benchmark", reports)]
@@ -143,7 +154,7 @@ def log_wandb(report: Mapping[str, Any], *, project: str, group: str | None) -> 
         group=group,
         name=report["tag"],
         job_type="eval",
-        config={"suite": report["suite"], **report["model"]},
+        config={"suite": report["suite"], **report["model"], **report.get("hybrid", {})},
     )
     run.log(metrics)
     url = run.url
@@ -162,6 +173,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--query-prefix", default=DEFAULT_QUERY_PREFIX)
     parser.add_argument("--passage-prefix", default=DEFAULT_PASSAGE_PREFIX)
     add_encoder_arguments(parser)
+    add_hybrid_arguments(parser)
     parser.add_argument("--tag", help="report filename stem")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument(
@@ -177,7 +189,12 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     args.model, model_label = resolve_model_selection(args.model)
-    default_tag = re.sub(r"[^\w.-]+", "-", f"{model_label}__{args.suite}")
+    tag_stem = f"{model_label}__{args.suite}"
+    if args.bm25_weight > 0.0:
+        tag_stem += f"__bm25w{args.bm25_weight:g}"
+        if not args.bm25_script_gate:
+            tag_stem += "_nogate"
+    default_tag = re.sub(r"[^\w.-]+", "-", tag_stem)
     tag = args.tag if args.tag is not None else default_tag
     if not re.fullmatch(r"[\w.-]+", tag) or tag in {".", ".."}:
         parser.error("--tag must be a filename stem (letters, numbers, _, -, .)")
@@ -192,6 +209,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     benchmarks: dict[str, dict[str, Any]] = {}
     doc_cache: dict[str, tuple[list[str], Any, float]] = {}
+    bm25_cache: dict[str, BM25Index] = {}
     shared_sources = {
         spec.source
         for spec in specs
@@ -213,6 +231,24 @@ def main(argv: list[str] | None = None) -> None:
                 batch_size=args.batch_size,
             )
             doc_cache[corpus_key] = cached
+        cached_bm25 = bm25_cache.get(corpus_key) if args.bm25_weight > 0.0 else None
+        if (
+            args.bm25_weight > 0.0
+            and cached_bm25 is None
+            and cached is not None
+            and dataset.documents
+        ):
+            corpus_has_bn = corpus_has_bengali_script(dataset.documents[did] for did in cached[0])
+            if not args.bm25_script_gate or any(
+                not is_cross_script_banglish(query, corpus_has_bn)
+                for query in dataset.queries.values()
+            ):
+                cached_bm25 = BM25Index(
+                    [dataset.documents[did] for did in cached[0]],
+                    k1=args.bm25_k1,
+                    b=args.bm25_b,
+                )
+                bm25_cache[corpus_key] = cached_bm25
         scores = evaluate_dataset(
             dataset,
             embed,
@@ -221,6 +257,11 @@ def main(argv: list[str] | None = None) -> None:
             passage_prefix=args.passage_prefix,
             batch_size=args.batch_size,
             precomputed_docs=cached,
+            bm25_weight=args.bm25_weight,
+            bm25_k1=args.bm25_k1,
+            bm25_b=args.bm25_b,
+            bm25_script_gate=args.bm25_script_gate,
+            precomputed_bm25=cached_bm25,
         )
         benchmarks[spec.key] = {
             **dataset.provenance,
@@ -233,6 +274,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{spec.key}: nDCG@10 {scores['ndcg@10']:.4f}", flush=True)
 
     members = {key: [spec.key for spec in specs if spec.aggregate == key] for key in SUMMARY_KEYS}
+    hybrid_provenance = {
+        "bm25_weight": float(args.bm25_weight),
+        "bm25_k1": float(args.bm25_k1),
+        "bm25_b": float(args.bm25_b),
+        "bm25_script_gate": bool(args.bm25_script_gate),
+        "bm25_gated_queries": sum(int(row["bm25_gated_queries"]) for row in benchmarks.values()),
+    }
     report = {
         "tag": tag,
         "suite": args.suite,
@@ -252,6 +300,8 @@ def main(argv: list[str] | None = None) -> None:
             "requested_dtype": args.dtype,
             **model_stats,
         },
+        "hybrid": hybrid_provenance,
+        **hybrid_provenance,
         "num_benchmarks": len(benchmarks),
         "errors": sum(row["errors"] for row in benchmarks.values()),
         "work_items": sum(row["work_items"] for row in benchmarks.values()),
