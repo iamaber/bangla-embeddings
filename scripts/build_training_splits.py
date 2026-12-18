@@ -193,7 +193,7 @@ def build_training_splits(
                 if (
                     name == "wikipedia-bn"
                     and group.startswith("wiki-bn:")
-                    and group.split(":", 1)[1] in index.miracl_dev_articles
+                    and group.split(":", 1)[1] in index.held_out_articles
                 ):
                     reason = reason or "article"
                 if reason and group not in bad:
@@ -313,8 +313,7 @@ def build_training_splits(
         files["distill_corpus.jsonl"] = write_jsonl(staged / "distill_corpus.jsonl", distill)
 
         contrast: list[dict[str, Any]] = []
-        contrast_stats: dict[str, Counter[str]] = {}
-        # Bengali is always the target side of a parallel distillation pair.
+        contrast_stats: dict[str, dict[str, Any]] = {}
         parallel: list[dict[str, str]] = []
 
         def append_record(
@@ -380,7 +379,7 @@ def build_training_splits(
         for did, text in mdocs.items():
             article = did.split("#", 1)[0]
             reason = _match(index, text)
-            if article in index.miracl_dev_articles:
+            if article in index.held_out_articles:
                 article_bad.add(article)
                 doc_stats["dropped_article_leakage"] += 1
             elif reason:
@@ -474,11 +473,12 @@ def build_training_splits(
                         article_id=did.partition("#")[0],
                     )
             mstats["output_rows"] += len(contrast) - before
-        mstats["synthetic_views"] = vst
-        mstats["judged_documents"] = doc_stats
-        contrast_stats["miracl-bn-train"] = mstats
+        contrast_stats["miracl-bn-train"] = {
+            **mstats,
+            "synthetic_views": vst,
+            "judged_documents": doc_stats,
+        }
 
-        # WANDS uses only positive and grade-zero judgments in its training fold.
         w_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for rel in wrels:
             if rel["query_id"] in train_ids:
@@ -539,10 +539,8 @@ def build_training_splits(
                 )
             wstats["retained_rows"] += 1
             wstats["output_rows"] += len(positives)
-        wstats["judged_documents"] = wdoc_stats
-        contrast_stats["wands_train"] = wstats
+        contrast_stats["wands_train"] = {**wstats, "judged_documents": wdoc_stats}
 
-        # Human pairs are positive-only; BanglaTLit trains only the Banglish→Bengali direction.
         pair_sources = (
             (
                 "dakshina-bn-dev",
@@ -654,16 +652,20 @@ def build_training_splits(
             "files": files,
         }
         write_manifest(staged / "manifest.json", manifest)
-        # Publish data first and the manifest last; existing unrelated files remain untouched.
-        for path in sorted(staged.rglob("*"), key=lambda item: item.name == "manifest.json"):
-            if path.is_file():
-                relative = path.relative_to(staged)
-                target = output_dir / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                path.replace(target)
+        publish_data_then_manifests(staged, output_dir)
         return manifest
     finally:
         shutil.rmtree(staged, ignore_errors=True)
+
+
+def publish_data_then_manifests(staged: Path, output_dir: Path) -> None:
+    files = sorted(path for path in staged.rglob("*") if path.is_file())
+    data = [path for path in files if path.name != "manifest.json"]
+    manifests = [path for path in files if path.name == "manifest.json"]
+    for path in (*data, *manifests):
+        target = output_dir / path.relative_to(staged)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        path.replace(target)
 
 
 def main(argv: list[str] | None = None) -> int:

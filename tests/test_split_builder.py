@@ -1,5 +1,3 @@
-"""Focused tests for Banglish views and split leakage checks."""
-
 from __future__ import annotations
 
 import json

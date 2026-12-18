@@ -1,5 +1,3 @@
-"""Verify checksums, record counts, schemas, and git hygiene for data/sources/."""
-
 from __future__ import annotations
 
 import hashlib
@@ -23,6 +21,7 @@ JSONL_FILES = {
     "documents.jsonl",
     "qrels.jsonl",
     "pairs.jsonl",
+    "items.jsonl",
     "transcripts.jsonl",
     "reviews.jsonl",
 }
@@ -48,8 +47,9 @@ def iter_rows(path: Path, metadata: dict[str, Any]):
 
 def require_text(row: dict[str, Any], key: str, loc: Any) -> str:
     value = row.get(key)
-    require(isinstance(value, str) and bool(value.strip()), f"{loc}: invalid {key}")
-    return value  # type: ignore[return-value]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{loc}: invalid {key}")
+    return value
 
 
 def add_unique(seen: set[Any], key: Any, loc: str) -> None:
@@ -131,14 +131,16 @@ def verify(
     grades: set[int] = set()
     files = metadata["files"]
 
-    # Process documents/queries before qrels.jsonl, and validate qrels.jsonl last.
-    ordered_names = sorted(files, key=lambda name: (name == "qrels.jsonl", name))
-    for name in ordered_names:
+    def checked_path(name: str) -> Path:
         path = manifest.parent / name
         require(
             path.resolve().is_relative_to(manifest.parent.resolve()),
             f"{manifest}: unsafe filename",
         )
+        return path
+
+    for name in sorted(name for name in files if name != "qrels.jsonl"):
+        path = checked_path(name)
         if name not in JSONL_FILES:
             actual = hashlib.sha256(path.read_bytes()).hexdigest()
             require(actual == files[name]["sha256"], f"{path}: SHA-256 mismatch")
@@ -146,30 +148,10 @@ def verify(
 
         ids: set[Any] = set()
         seen[name] = ids
-        if name == "qrels.jsonl":
-            if "documents.jsonl" in seen:
-                doc_ids = seen["documents.jsonl"]
-            elif "corpus_source" in metadata:
-                doc_ids = _resolve_corpus_ids(manifest, metadata, sources_root, corpus_cache)
-            else:
-                doc_ids = set()
-            query_ids = seen.get("queries.jsonl", set())
-
         for row, loc in iter_rows(path, files[name]):
-            if name == "qrels.jsonl":
-                qid = require_text(row, "query_id", loc)
-                did = require_text(row, "document_id", loc)
-                require(qid in query_ids and did in doc_ids, f"{loc}: dangling judgment")
-                grade = row.get("grade")
-                require(
-                    type(grade) is int and grade in expected_grades,
-                    f"{loc}: invalid grade",
-                )
-                grades.add(grade)
-                add_unique(ids, (qid, did), loc)
-            else:
-                add_unique(ids, require_text(row, "id", loc), loc)
-                if name == "pairs.jsonl":
+            add_unique(ids, require_text(row, "id", loc), loc)
+            if name == "pairs.jsonl":
+                if "bn" in row:
                     bn = require_text(row, "bn", loc)
                     if "en" in row:
                         other = require_text(row, "en", loc)
@@ -182,24 +164,68 @@ def verify(
                         f"{loc}: wrong scripts",
                     )
                     add_unique(pairs, (bn, other), loc)
+                elif "query" in row and "text" in row:
+                    require(isinstance(row.get("query"), str), f"{loc}: invalid query")
+                    require_text(row, "text", loc)
                 else:
-                    value = require_text(row, "text", loc)
-                    if name == "queries_latn.jsonl":
-                        require(bool(LATIN.search(value)), f"{loc}: expected Latin script")
-                    if name == "transcripts.jsonl":
-                        require(
-                            not ({"speaker", "speaker_id", "user_id"} & row.keys()),
-                            f"{loc}: speaker field present",
-                        )
-                    if name == "reviews.jsonl":
-                        require_text(row, "product_group", loc)
-                        require_text(row, "product", loc)
-                        require_text(row, "category", loc)
-                        require(
-                            row.get("script") in {"bengali", "latin", "mixed"},
-                            f"{loc}: invalid script bucket",
-                        )
+                    raise ValueError(f"{loc}: expected bn+(en|banglish) or query+text")
+            elif name == "items.jsonl":
+                require_text(row, "query", loc)
+                passages = row.get("passages")
+                require(
+                    isinstance(passages, list)
+                    and bool(passages)
+                    and all(isinstance(p, str) and p.strip() for p in passages),
+                    f"{loc}: invalid passages",
+                )
+                annotations = row.get("passage_annotations")
+                require(
+                    isinstance(annotations, list)
+                    and all(type(a) is int for a in annotations),
+                    f"{loc}: invalid passage_annotations",
+                )
+            else:
+                value = require_text(row, "text", loc)
+                if name == "queries_latn.jsonl":
+                    require(bool(LATIN.search(value)), f"{loc}: expected Latin script")
+                if name == "transcripts.jsonl":
+                    require(
+                        not ({"speaker", "speaker_id", "user_id"} & row.keys()),
+                        f"{loc}: speaker field present",
+                    )
+                if name == "reviews.jsonl":
+                    require_text(row, "product_group", loc)
+                    require_text(row, "product", loc)
+                    require_text(row, "category", loc)
+                    require(
+                        row.get("script") in {"bengali", "latin", "mixed"},
+                        f"{loc}: invalid script bucket",
+                    )
         counts[name] = len(ids)
+
+    if "qrels.jsonl" in files:
+        path = checked_path("qrels.jsonl")
+        if "documents.jsonl" in seen:
+            doc_ids = seen["documents.jsonl"]
+        elif "corpus_source" in metadata:
+            doc_ids = _resolve_corpus_ids(manifest, metadata, sources_root, corpus_cache)
+        else:
+            doc_ids = set()
+        query_ids = seen.get("queries.jsonl", set())
+        judgments: set[Any] = set()
+        seen["qrels.jsonl"] = judgments
+        for row, loc in iter_rows(path, files["qrels.jsonl"]):
+            qid = require_text(row, "query_id", loc)
+            did = require_text(row, "document_id", loc)
+            require(qid in query_ids and did in doc_ids, f"{loc}: dangling judgment")
+            grade = row.get("grade")
+            require(
+                type(grade) is int and grade in expected_grades,
+                f"{loc}: invalid grade",
+            )
+            grades.add(grade)
+            add_unique(judgments, (qid, did), loc)
+        counts["qrels.jsonl"] = len(judgments)
 
     require(bool(counts), f"{manifest}: no recognized records")
     if "documents.jsonl" in seen:
@@ -218,9 +244,7 @@ def verify(
 
 
 def check_git_hygiene(repo_root: Path = REPO_ROOT) -> None:
-    result = subprocess.check_output(
-        ["git", "ls-files", "--", "data/"], cwd=repo_root, text=True
-    )
+    result = subprocess.check_output(["git", "ls-files", "--", "data/"], cwd=repo_root, text=True)
     require(not result.strip(), "data files are tracked")
     subprocess.run(
         ["git", "check-ignore", "-q", "data/verify_sources.py"],
@@ -231,9 +255,7 @@ def check_git_hygiene(repo_root: Path = REPO_ROOT) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = argv if argv is not None else sys.argv[1:]
-    manifests = [Path(arg).resolve() for arg in args] or sorted(
-        SOURCES.rglob("manifest.json")
-    )
+    manifests = [Path(arg).resolve() for arg in args] or sorted(SOURCES.rglob("manifest.json"))
     require(bool(manifests), "no source manifests")
     corpus_cache: dict[Path, set[str]] = {}
     for path in manifests:

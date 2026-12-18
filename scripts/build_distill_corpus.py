@@ -2,8 +2,9 @@
 
 The parent prepared directory is copied unchanged except for ``distill_corpus.jsonl``, which
 keeps every original row and appends ``--miracl-passages`` new passages from the local MIRACL
-Bengali corpus in seeded hash order. A passage is excluded when it belongs to a MIRACL dev
-article (judged passages and their siblings), matches the held-out evaluation deny index,
+Bengali corpus in seeded hash order. A passage is excluded when it belongs to a Wikipedia
+article judged by MIRACL dev or Mr. TyDi test (judged passages and their siblings; counted as
+``miracl_dev_article``), matches the held-out evaluation deny index,
 duplicates an existing training text, or falls outside the character-length bounds.
 """
 
@@ -41,10 +42,7 @@ DEFAULT_ARCHIVE = ROOT / "outputs" / "colab" / "clean-colab-02" / "audited-score
 DEFAULT_OUTPUT = DATA_DIR / "prepared" / "hillclimb-modal-03"
 DEFAULT_LABEL = "miracl-bn-corpus"
 MIN_CHARS = 40
-# 99th percentile of the corpus is ~1.6k characters; the student trains at 256 tokens, so
-# longer passages would mostly be truncated boilerplate (lists, tables).
 MAX_CHARS = 1500
-# Every text field a training row can carry; used to reject new passages that repeat one.
 TEXT_FIELDS = ("text", "source_text", "target_text", "query", "positive")
 
 
@@ -53,7 +51,6 @@ def _digest(text: str) -> bytes:
 
 
 def verify_prepared(directory: Path, root: Path = ROOT) -> dict[str, Any]:
-    """Apply the Colab ``verify_data`` receipt checks to a prepared directory."""
     manifest = json.loads((directory / "manifest.json").read_bytes())
     scoring = manifest.get("banglatlit_quality")
     if scoring and sha256_file(directory / scoring["file"]) != scoring["sha256"]:
@@ -80,7 +77,6 @@ def verify_prepared(directory: Path, root: Path = ROOT) -> dict[str, Any]:
 
 
 def extract_parent(archive: Path, parent: Path, root: Path = ROOT) -> None:
-    """Extract only the prepared parent directory from a Colab archive into ``root``."""
     prefix = parent.resolve().relative_to(root.resolve()).as_posix() + "/"
     with tarfile.open(archive) as tar:
         members = [m for m in tar.getmembers() if m.name.startswith(prefix)]
@@ -114,13 +110,12 @@ def build_distill_corpus(
     max_chars: int = MAX_CHARS,
     root: Path = ROOT,
 ) -> dict[str, Any]:
-    """Write ``output`` as ``parent`` plus ``passages`` new clean MIRACL corpus passages."""
     if passages < 1:
         raise ValueError("passages must be positive")
     if output.exists():
         raise FileExistsError(f"output directory already exists: {output}")
-    if not index.miracl_dev_articles:
-        raise ValueError("eval index has no MIRACL dev articles; refusing an unaudited build")
+    if not index.held_out_articles:
+        raise ValueError("eval index has no held-out articles; refusing an unaudited build")
     parent_manifest = verify_prepared(parent, root)
     if label in parent_manifest["files"][DISTILL]["retained_sources"]:
         raise ValueError(f"{label}: source label already present in {parent}")
@@ -135,7 +130,6 @@ def build_distill_corpus(
     if documents_sha256 != corpus_manifest["files"]["documents.jsonl"]["sha256"]:
         raise ValueError(f"{documents}: sha256 does not match its manifest")
 
-    # Seeded hash order over passage IDs; keep byte offsets so the corpus is not held in memory.
     order: list[tuple[bytes, str, int]] = []
     with documents.open("rb") as inp:
         offset = 0
@@ -160,7 +154,7 @@ def build_distill_corpus(
             text = json.loads(inp.readline())["text"]
             article = doc_id.partition("#")[0]
             length = len(text.strip())
-            if article in index.miracl_dev_articles:
+            if article in index.held_out_articles:
                 excluded["miracl_dev_article"] += 1
             elif length < min_chars:
                 excluded["too_short"] += 1
@@ -207,7 +201,7 @@ def build_distill_corpus(
         "min_chars": min_chars,
         "max_chars": max_chars,
         "excluded": dict(sorted(excluded.items())),
-        "held_out_miracl_articles": len(index.miracl_dev_articles),
+        "held_out_miracl_articles": len(index.held_out_articles),
         "eval_items": len(index.items),
     }
 

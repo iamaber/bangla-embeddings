@@ -1,11 +1,10 @@
-"""Tests for expanding the distillation corpus with clean MIRACL corpus passages."""
-
 from __future__ import annotations
 
 import hashlib
 import json
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -22,22 +21,28 @@ CLEAN = {
     f"200#{i}": f"clean passage number {word} describes a distinct harbour town and its boats"
     for i, word in enumerate(("one", "two", "three", "four", "five", "six"))
 }
-# Passage id -> exclusion reason; None marks a clean passage.
-CORPUS: dict[str, tuple[str, str | None]] = {
-    "100#0": (JUDGED, "miracl_dev_article"),
-    "100#1": (
+
+
+class CorpusRow(NamedTuple):
+    text: str
+    excluded_reason: str | None
+
+
+CORPUS: dict[str, CorpusRow] = {
+    "100#0": CorpusRow(JUDGED, "miracl_dev_article"),
+    "100#1": CorpusRow(
         "a sibling paragraph of the held out article with no shared wording",
         "miracl_dev_article",
     ),
-    "300#0": ("too short", "too_short"),
-    "300#1": ("long " * 400, "too_long"),
-    "400#0": (
+    "300#0": CorpusRow("too short", "too_short"),
+    "300#1": CorpusRow("long " * 400, "too_long"),
+    "400#0": CorpusRow(
         "An existing training passage, about weaving\u200c baskets from river reeds!",
         "duplicate_text",
     ),
-    "500#0": (QUERY.upper(), "eval_exact"),
-    "600#0": (f"preface words here {JUDGED} oscar", "eval_shingle"),
-    **{doc_id: (text, None) for doc_id, text in CLEAN.items()},
+    "500#0": CorpusRow(QUERY.upper(), "eval_exact"),
+    "600#0": CorpusRow(f"preface words here {JUDGED} oscar", "eval_shingle"),
+    **{doc_id: CorpusRow(text, None) for doc_id, text in CLEAN.items()},
 }
 
 
@@ -52,7 +57,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     corpus = sources / "miracl-bn-corpus"
     _write_source(
         corpus,
-        [{"id": doc_id, "text": text} for doc_id, (text, _) in CORPUS.items()],
+        [{"id": doc_id, "text": row.text} for doc_id, row in CORPUS.items()],
         "documents.jsonl",
         "Apache-2.0",
     )
@@ -129,7 +134,7 @@ def test_expansion_excludes_leaks_and_records_receipts(tmp_path: Path) -> None:
     for doc_id in order:
         if clean_seen == len(CLEAN):
             break
-        reason = CORPUS[doc_id][1]
+        reason = CORPUS[doc_id].excluded_reason
         if reason is None:
             clean_seen += 1
         else:

@@ -1,5 +1,3 @@
-"""Unit tests for source manifest verification and anti-leakage checks."""
-
 from __future__ import annotations
 
 import json
@@ -95,7 +93,6 @@ def test_verify_rejects_dangling_corpus_doc_and_latn_mismatch(tmp_path: Path) ->
     with pytest.raises(ValueError, match="dangling judgment"):
         verify(eval_manifest, sources_root=sources_root)
 
-    # Fix qrel, break queries_latn ID alignment.
     qrels_meta = write_jsonl(
         eval_dir / "qrels.jsonl", [{"query_id": "q1", "document_id": "d1", "grade": 1}]
     )
@@ -157,19 +154,16 @@ def test_leakage_audit_exact_shingle_and_clean() -> None:
     report = audit_records(
         idx,
         [
-            # Exact canonical match despite casing, punctuation, extra whitespace
-            ("query", "t1", "  dhaka university   kobe protisthito hoy  "),
-            # >=80% 8-word shingle containment with a minor trailing edit
+            ("query", "exact", "  dhaka university   kobe protisthito hoy  "),
             (
                 "document",
-                "t2",
+                "shingle",
                 (
                     "ঢাকা বিশ্ববিদ্যালয় ১৯২১ সালের ১ জুলাই পূর্ব বাংলার প্রথম বিশ্ববিদ্যালয় হিসেবে "
                     "প্রতিষ্ঠিত হয় এবং শিক্ষাক্ষেত্রে গুরুত্বপূর্ণ ভূমিকা রাখে বলে জানা যায়।"
                 ),
             ),
-            # Completely unrelated clean record
-            ("document", "t3", "চট্টগ্রাম বন্দর বাংলাদেশের প্রধান সমুদ্রবন্দর হিসেবে পরিচিত।"),
+            ("document", "clean", "চট্টগ্রাম বন্দর বাংলাদেশের প্রধান সমুদ্রবন্দর হিসেবে পরিচিত।"),
         ],
     )
 
@@ -208,8 +202,10 @@ def test_canonicalize_preserves_bengali_marks_and_indexes_indicqa(tmp_path: Path
         encoding="utf-8",
     )
     idx = build_eval_index(sources)
-    assert idx.match("মঙ্গল পাণ্ডে কে ছিলেন?")["eval_source"] == "indicqa-bn-eval"
-    assert idx.match("amar sonar bangla")["eval_source"] == "banglatlit-bn-test"
+    indicqa_hit = idx.match("মঙ্গল পাণ্ডে কে ছিলেন?")
+    assert indicqa_hit is not None and indicqa_hit["eval_source"] == "indicqa-bn-eval"
+    banglatlit_hit = idx.match("amar sonar bangla")
+    assert banglatlit_hit is not None and banglatlit_hit["eval_source"] == "banglatlit-bn-test"
 
 
 @pytest.mark.parametrize("joiner", ["\u200c", "\u200d"])

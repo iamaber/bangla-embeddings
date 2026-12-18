@@ -33,14 +33,13 @@ INPUTS = {
 def clean_rows(
     path: Path, kind: str, index: EvalDenyIndex, removed: Counter[str]
 ) -> Iterator[dict[str, Any]]:
-    """Drop contaminated rows, but keep clean query/positive pairs with filtered negatives."""
     _, keys = INPUTS[kind]
     for row in iter_jsonl(path):
         article_id = row.get("article_id")
         if article_id is not None:
             if not isinstance(article_id, str) or not article_id.strip():
-                raise ValueError(f"{path}: article_id must be a nonblank MIRACL Wikipedia page ID")
-            if article_id.strip().partition("#")[0] in index.miracl_dev_articles:
+                raise ValueError(f"{path}: article_id must be a nonblank Wikipedia page ID")
+            if article_id.strip().partition("#")[0] in index.held_out_articles:
                 removed["rows"] += 1
                 continue
         if any(index.match(row[key]) is not None for key in keys):
@@ -48,9 +47,13 @@ def clean_rows(
             continue
         if kind == "contrastive":
             negatives = row["negatives"]
-            clean = [text for text in negatives if index.match(text) is None]
-            removed["negatives"] += len(negatives) - len(clean)
-            row["negatives"] = clean
+            kept_idx = [i for i, text in enumerate(negatives) if index.match(text) is None]
+            removed["negatives"] += len(negatives) - len(kept_idx)
+            row["negatives"] = [negatives[i] for i in kept_idx]
+            for aligned in ("grades", "teacher_neg_scores"):
+                vals = row.get(aligned)
+                if isinstance(vals, list) and len(vals) == len(negatives):
+                    row[aligned] = [vals[i] for i in kept_idx]
         yield row
 
 

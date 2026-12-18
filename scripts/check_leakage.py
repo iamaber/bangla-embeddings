@@ -29,10 +29,10 @@ MIN_CONTAINMENT = 0.80
 DEFAULT_REPORT = DATA_DIR / "reports" / "leakage-audit.json"
 RETRIEVAL_EVAL_SOURCES = ("miracl-bn-dev", "mrtydi-bn-test", "belebele-bn", "indicqa-bn-eval")
 PAIR_EVAL_SOURCES = ("dakshina-bn-test", "banglatlit-bn-test")
+ARTICLE_EVAL_SOURCES = ("miracl-bn-dev", "mrtydi-bn-test")
 
 
 def canonicalize(text: str | None) -> str:
-    """Remove joiners, normalize NFC, casefold, and collapse punctuation and spaces."""
     if not text:
         return ""
     norm = unicodedata.normalize("NFC", text.replace("\u200c", "").replace("\u200d", "")).casefold()
@@ -45,7 +45,6 @@ def _fold_bengali_vowel_length(canonical_text: str) -> str:
 
 
 def word_shingles(canonical_text: str, k: int = SHINGLE_WORDS) -> set[str]:
-    """Return unique k-word shingles from canonicalized text."""
     words = canonical_text.split()
     if len(words) < k:
         return set()
@@ -62,14 +61,12 @@ class EvalItem:
 
 
 class EvalDenyIndex:
-    """Index held-out text and MIRACL dev article IDs."""
-
     def __init__(self) -> None:
         self.items: list[EvalItem] = []
         self.exact_map: dict[str, list[int]] = defaultdict(list)
         self.query_spellings: dict[str, int] = {}
         self.shingle_map: dict[str, list[int]] = defaultdict(list)
-        self.miracl_dev_articles: set[str] = set()
+        self.held_out_articles: set[str] = set()
 
     def add(self, source: str, kind: str, record_id: str, text: str) -> None:
         canon = canonicalize(text)
@@ -93,7 +90,6 @@ class EvalDenyIndex:
             self.shingle_map[sh].append(idx)
 
     def match(self, text: str) -> dict[str, Any] | None:
-        """Return first exact or >=80% shingle containment match against the eval index."""
         canon = canonicalize(text)
         if not canon:
             return None
@@ -147,9 +143,12 @@ class EvalDenyIndex:
         return best
 
 
-def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
-    opener = gzip.open if path.suffix == ".gz" else Path.open
-    with opener(path, "rt", encoding="utf-8") as inp:  # type: ignore[call-overload]
+def iter_jsonl_or_gz(path: Path) -> Iterable[dict[str, Any]]:
+    if path.suffix == ".gz":
+        inp = gzip.open(path, "rt", encoding="utf-8")
+    else:
+        inp = path.open(encoding="utf-8")
+    with inp:
         for line in inp:
             if line.strip():
                 yield json.loads(line)
@@ -162,18 +161,20 @@ def _index_retrieval_eval(
     if not eval_dir.is_dir():
         return
     manifest = json.loads((eval_dir / "manifest.json").read_text(encoding="utf-8"))
-    for row in _iter_jsonl(eval_dir / "queries.jsonl"):
+    for row in iter_jsonl_or_gz(eval_dir / "queries.jsonl"):
         index.add(name, "query", row["id"], row["text"])
         for style in STYLES:
             synthetic = romanize(row["text"], style, 0)
             index.add(name, "query_synthetic", f"{row['id']}:{style}", synthetic)
     if (eval_dir / "queries_latn.jsonl").is_file():
-        for row in _iter_jsonl(eval_dir / "queries_latn.jsonl"):
+        for row in iter_jsonl_or_gz(eval_dir / "queries_latn.jsonl"):
             index.add(name, "query_latn", row["id"], row["text"])
 
-    judged_doc_ids = {row["document_id"] for row in _iter_jsonl(eval_dir / "qrels.jsonl")}
-    if name == "miracl-bn-dev":
-        index.miracl_dev_articles.update(doc_id.partition("#")[0] for doc_id in judged_doc_ids)
+    judged_doc_ids = {row["document_id"] for row in iter_jsonl_or_gz(eval_dir / "qrels.jsonl")}
+    judged_articles: set[str] = set()
+    if name in ARTICLE_EVAL_SOURCES:
+        judged_articles = {doc_id.partition("#")[0] for doc_id in judged_doc_ids}
+        index.held_out_articles.update(judged_articles)
     if (eval_dir / "documents.jsonl").is_file():
         doc_path = eval_dir / "documents.jsonl"
     elif "corpus_source" in manifest:
@@ -182,14 +183,14 @@ def _index_retrieval_eval(
         return
 
     remaining_docs = judged_doc_ids.copy() if require_complete else None
-    for row in _iter_jsonl(doc_path):
+    for row in iter_jsonl_or_gz(doc_path):
         doc_id = row["id"]
         if doc_id in judged_doc_ids:
             before = len(index.items)
             index.add(name, "judged_doc", doc_id, row["text"])
             if remaining_docs is not None and len(index.items) > before:
                 remaining_docs.discard(doc_id)
-        elif name == "miracl-bn-dev" and doc_id.partition("#")[0] in index.miracl_dev_articles:
+        elif name in ARTICLE_EVAL_SOURCES and doc_id.partition("#")[0] in judged_articles:
             index.add(name, "article_passage", doc_id, row["text"])
     if remaining_docs:
         raise ValueError(f"{name}: missing held-out documents: {', '.join(sorted(remaining_docs))}")
@@ -208,7 +209,7 @@ def build_eval_index(
     for pair_source in PAIR_EVAL_SOURCES:
         pair_path = sources_dir / pair_source / "pairs.jsonl"
         if pair_path.is_file():
-            for row in _iter_jsonl(pair_path):
+            for row in iter_jsonl_or_gz(pair_path):
                 index.add(pair_source, "pair_bn", row["id"], row["bn"])
                 index.add(pair_source, "pair_banglish", row["id"], row["banglish"])
 
@@ -232,7 +233,7 @@ def build_eval_index(
             for ext in (".jsonl", ".jsonl.gz"):
                 cand = banglatok_dir / "data" / "processed" / f"{split}{ext}"
                 if cand.is_file():
-                    for i, row in enumerate(_iter_jsonl(cand), 1):
+                    for i, row in enumerate(iter_jsonl_or_gz(cand), 1):
                         index.add(
                             f"banglatok-{split}",
                             "holdout",
@@ -249,7 +250,6 @@ def index_wands_holdout(
     qrels: Iterable[dict[str, Any]],
     documents: Iterable[dict[str, Any]],
 ) -> None:
-    """Exclude held-out queries and relevant products without a positive training judgment."""
     eval_ids: set[str] = set()
     before = len(index.items)
     for row in queries:
@@ -273,7 +273,6 @@ def index_wands_holdout(
 def audit_records(
     index: EvalDenyIndex, records: Iterable[tuple[str, str, str]], max_examples: int = 10
 ) -> dict[str, Any]:
-    """Audit (bucket, record_id, text) tuples against an EvalDenyIndex."""
     scanned = 0
     exact_hits = 0
     shingle_hits = 0
@@ -318,32 +317,32 @@ def audit_records(
 def _iter_source_records(sources_dir: Path, rel_name: str) -> Iterable[tuple[str, str, str]]:
     src_dir = sources_dir / rel_name
     if rel_name == "miracl-bn-train":
-        for row in _iter_jsonl(src_dir / "queries.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "queries.jsonl"):
             yield ("query", row["id"], row["text"])
-        judged_ids = {row["document_id"] for row in _iter_jsonl(src_dir / "qrels.jsonl")}
+        judged_ids = {row["document_id"] for row in iter_jsonl_or_gz(src_dir / "qrels.jsonl")}
         manifest = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
         doc_path = (src_dir / manifest["corpus_source"] / "documents.jsonl").resolve()
-        for row in _iter_jsonl(doc_path):
+        for row in iter_jsonl_or_gz(doc_path):
             if row["id"] in judged_ids:
                 yield ("judged_doc", row["id"], row["text"])
         return
 
     if (src_dir / "documents.jsonl").is_file():
-        for row in _iter_jsonl(src_dir / "documents.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "documents.jsonl"):
             yield ("document", row["id"], row["text"])
     if (src_dir / "transcripts.jsonl").is_file():
-        for row in _iter_jsonl(src_dir / "transcripts.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "transcripts.jsonl"):
             yield ("transcript", row["id"], row["text"])
     if (src_dir / "reviews.jsonl").is_file():
-        for row in _iter_jsonl(src_dir / "reviews.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "reviews.jsonl"):
             yield ("review", row["id"], row["text"])
     if (src_dir / "pairs.jsonl").is_file():
-        for row in _iter_jsonl(src_dir / "pairs.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "pairs.jsonl"):
             yield ("pair_bn", row["id"], row["bn"])
             other_key = "banglish" if "banglish" in row else "en"
             yield (f"pair_{other_key}", row["id"], row[other_key])
     if (src_dir / "queries.jsonl").is_file():
-        for row in _iter_jsonl(src_dir / "queries.jsonl"):
+        for row in iter_jsonl_or_gz(src_dir / "queries.jsonl"):
             yield ("query", row["id"], row["text"])
 
 
