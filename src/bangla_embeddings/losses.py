@@ -1,5 +1,3 @@
-"""Contrastive, distillation, and embedding-retention objectives."""
-
 from __future__ import annotations
 
 import math
@@ -21,6 +19,7 @@ def info_nce_loss(
     neg_emb: Any | None = None,
     temperature: float = 0.05,
     false_negative_mask: Any | None = None,
+    reduction: str = "mean",
 ) -> Any:
     """Compute diagonal-label InfoNCE, excluding masked off-diagonal positives."""
     import torch
@@ -65,7 +64,7 @@ def info_nce_loss(
                 )
         logits = logits / temperature
         labels = torch.arange(batch_size, device=query.device)
-        return functional.cross_entropy(logits, labels)
+        return functional.cross_entropy(logits, labels, reduction=reduction)
 
 
 def distillation_loss(
@@ -120,7 +119,6 @@ def relational_distillation_loss(
 def margin_mse_loss(
     student_pos_sim: Any, student_neg_sim: Any, teacher_pos_sim: Any, teacher_neg_sim: Any
 ) -> Any:
-    """Match the teacher's positive-minus-negative similarity margins."""
     import torch.nn.functional as functional
 
     if not student_pos_sim.numel() or any(
@@ -131,6 +129,27 @@ def margin_mse_loss(
     student_margin = student_pos_sim.float() - student_neg_sim.float()
     teacher_margin = teacher_pos_sim.detach().float() - teacher_neg_sim.detach().float()
     return functional.mse_loss(student_margin, teacher_margin)
+
+
+def listwise_kd_loss(student_logits: Any, teacher_logits: Any, mask: Any) -> Any:
+    """Mean KL(teacher || student) over each row's valid candidates (``mask`` true)."""
+    import torch
+    import torch.nn.functional as functional
+
+    if student_logits.ndim != 2:
+        raise ValueError("student_logits, teacher_logits and mask must be 2D tensors")
+    if student_logits.shape != teacher_logits.shape or student_logits.shape != mask.shape:
+        raise ValueError("student_logits, teacher_logits and mask must share one shape")
+    mask = mask.to(device=student_logits.device, dtype=torch.bool)
+    if not mask.numel() or not mask.any(dim=1).all():
+        raise ValueError("every row needs at least one valid candidate")
+    with torch.autocast(device_type=student_logits.device.type, enabled=False):
+        student = functional.log_softmax(student_logits.float().masked_fill(~mask, -torch.inf), 1)
+        teacher = functional.log_softmax(
+            teacher_logits.detach().float().masked_fill(~mask, -torch.inf), 1
+        )
+        terms = teacher.exp() * (teacher - student)
+        return terms.masked_fill(~mask, 0.0).sum(1).mean()
 
 
 def english_retention_loss(current_emb: Any, anchor_emb: Any) -> Any:

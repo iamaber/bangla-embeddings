@@ -252,14 +252,12 @@ def _manifest(args):
 
 
 def hyperparameters(args: argparse.Namespace) -> dict[str, Any]:
-    """Serialize CLI arguments, converting filesystem paths to JSON strings."""
     return {
         key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
     }
 
 
 def checkpoint_file_hashes(directory: Path) -> dict[str, str]:
-    """Return SHA-256 digests for config, tokenizer, and model weight files in a checkpoint."""
     files = sorted(
         p
         for p in directory.iterdir()
@@ -284,7 +282,6 @@ def checkpoint_file_hashes(directory: Path) -> dict[str, str]:
 def verify_pinned_student_tokenizer(
     directory: Path, parser: argparse.ArgumentParser
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Verify exported student tokenizer files match pinned bn-bpe-28k digests."""
     from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME, VOCAB_SIZE
 
     for name in STUDENT_TOKENIZER_FILES:
@@ -358,11 +355,19 @@ def _student_weight_files(
     parser.error(f"no student checkpoint weights in {directory}")
 
 
+def _load_verified_tokenizer(directory: Path):
+    from transformers import AutoTokenizer
+
+    with TemporaryDirectory() as tokenizer_dir:
+        for name in STUDENT_TOKENIZER_FILES[:2]:
+            (Path(tokenizer_dir) / name).symlink_to(directory / name)
+        return AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+
+
 def load_student_checkpoint(
     directory: Path, parser: argparse.ArgumentParser, *, expected_preset: str | None = None
 ) -> StudentCheckpoint:
-    """Load and fingerprint the same student artifacts for both training stages."""
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from transformers import AutoConfig, AutoModel
 
     from src.bangla_embeddings.student import STUDENT_PRESETS
 
@@ -400,11 +405,7 @@ def load_student_checkpoint(
     ):
         parser.error(f"student config is inconsistent with preset {preset}")
 
-    # Only the verified export files may affect the tokenizer, not other checkpoint sidecars.
-    with TemporaryDirectory() as tokenizer_dir:
-        for name in STUDENT_TOKENIZER_FILES[:2]:
-            (Path(tokenizer_dir) / name).symlink_to(directory / name)
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+    tokenizer = _load_verified_tokenizer(directory)
     if len(tokenizer) != expect.mask_token_id + 1 or any(
         getattr(tokenizer, field) != getattr(expect, field) for field in fields[-4:]
     ):
@@ -427,7 +428,32 @@ def load_student_checkpoint(
     return StudentCheckpoint(directory, model, tokenizer, preset, manifest, files)
 
 
-def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
+TEACHER_DTYPES = ("fp32", "bf16")
+
+
+def add_teacher_dtype_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--teacher-dtype",
+        choices=TEACHER_DTYPES,
+        default="fp32",
+        help="frozen teacher weight dtype; bf16 requires CUDA",
+    )
+
+
+def resolve_teacher_dtype(name: str, device):
+    import torch
+
+    if name == "bf16":
+        if device.type != "cuda":
+            raise ValueError("--teacher-dtype bf16 requires a CUDA GPU")
+        major, _ = torch.cuda.get_device_capability(device)
+        if major < 8 or not torch.cuda.is_bf16_supported():
+            raise ValueError("--teacher-dtype bf16 requires a bf16-capable CUDA GPU (SM >= 8.0)")
+        return torch.bfloat16
+    return torch.float32
+
+
+def load_hf(model_id: str, revision: str | None = None, *, device="cpu", dtype=None):
     try:
         import torch
         from huggingface_hub import hf_hub_download
@@ -454,12 +480,11 @@ def load_hf(model_id: str, revision: str | None = None, *, device="cpu"):
     model = AutoModel.from_pretrained(
         model_id, revision=resolved_revision if not local else None, add_pooling_layer=False
     )
-    model.to(device=device, dtype=torch.float32)
+    model.to(device=device, dtype=torch.float32 if dtype is None else dtype)
     return model, tokenizer, provenance
 
 
 def pool_and_normalize(hidden_states, attention_mask, pooling: str = "mean"):
-    """Pool token states (masked mean, or the first/CLS token) in fp32 and L2-normalize."""
     import torch.nn.functional as functional
 
     from src.bangla_embeddings.student import mean_pool_and_normalize
@@ -487,7 +512,6 @@ def encode_texts(model, tokenizer, texts, *, device, max_length, pooling="mean")
 
 
 def start_wandb(args: argparse.Namespace):
-    """Open a W&B training run when ``--wandb-project`` is set; otherwise return None."""
     if args.wandb_project is None:
         return None
     import wandb
@@ -506,11 +530,6 @@ def start_wandb(args: argparse.Namespace):
 
 
 def mine_negatives(rows, max_negatives):
-    """Return batch-unique negatives for InfoNCE and each row's own (row, negative) edges.
-
-    A negative already claimed by an earlier row stays once in the InfoNCE pool, but every
-    row that lists it keeps its edge. Negatives equal to any batch positive are dropped.
-    """
     positives = {r["positive"] for r in rows}
     index: dict[str, int] = {}
     negatives: list[str] = []
@@ -546,31 +565,32 @@ def contrastive_batch_loss(
     max_negatives,
     prefixes=("", ""),
     teacher=None,
+    teacher_pooling="mean",
+    teacher_prefixes=E5_PREFIXES,
+    teacher_skip_banglish=False,
     margin_mse_weight=0.0,
+    teacher_score_scale=None,
+    listwise_kd_weight=0.0,
+    kd_temperature=1.0,
+    info_nce_weight=1.0,
 ):
-    """InfoNCE over in-batch positives and mined negatives, plus optional teacher margins.
-
-    ``teacher`` is an optional frozen ``(model, tokenizer)`` pair that always encodes with E5
-    ``query: ``/``passage: `` prefixes; its detached cosine margins on each row's own
-    negatives supervise the model's margins, scaled by ``margin_mse_weight``. Batches
-    without negatives use InfoNCE only.
-    """
     import torch
 
-    from src.bangla_embeddings.losses import info_nce_loss, margin_mse_loss
+    from src.bangla_embeddings.losses import info_nce_loss, listwise_kd_loss, margin_mse_loss
 
     negatives, edges = mine_negatives(rows, max_negatives)
     queries = [r["query"] for r in rows]
     positives = [r["positive"] for r in rows]
     passages = positives + negatives
 
-    def encode(enc_model, enc_tokenizer, query_prefix, passage_prefix):
+    def encode(enc_model, enc_tokenizer, query_prefix, passage_prefix, *, pooling="mean"):
         q = encode_texts(
             enc_model,
             enc_tokenizer,
             [query_prefix + text for text in queries],
             device=device,
             max_length=max_length,
+            pooling=pooling,
         )
         p = encode_texts(
             enc_model,
@@ -578,6 +598,7 @@ def contrastive_batch_loss(
             [passage_prefix + t for t in passages],
             device=device,
             max_length=max_length,
+            pooling=pooling,
         )
         return q, p
 
@@ -592,36 +613,95 @@ def contrastive_batch_loss(
             dtype=torch.bool,
             device=q.device,
         )
-    loss = info_nce_loss(
+    margin_edges = (
+        [(r, n) for r, n in edges if rows[r].get("lang") != "banglish"]
+        if teacher_skip_banglish
+        else edges
+    )
+    stored = {}
+    if teacher_score_scale is not None:
+        stored = {
+            r: (
+                rows[r]["teacher_pos_score"],
+                dict(zip(rows[r]["negatives"], rows[r]["teacher_neg_scores"], strict=True)),
+            )
+            for r in {r for r, _ in margin_edges}
+            if "teacher_pos_score" in rows[r]
+        }
+        margin_edges = [(r, n) for r, n in margin_edges if r in stored]
+    info_nce = info_nce_loss(
         q,
         p[: len(rows)],
         p[len(rows) :] if negatives else None,
         temperature=temperature,
         false_negative_mask=mask,
+        reduction="none" if stored and info_nce_weight != 1.0 else "mean",
     )
-    if teacher is None or not edges:
-        return loss
-    with torch.no_grad():
-        teacher_q, teacher_p = encode(teacher[0], teacher[1], *E5_PREFIXES)
-    row_ix = torch.tensor([r for r, _ in edges], device=q.device)
-    neg_ix = torch.tensor([len(rows) + n for _, n in edges], device=q.device)
+    if info_nce.ndim:
+        row_weight = torch.tensor(
+            [info_nce_weight if r in stored else 1.0 for r in range(len(rows))],
+            device=q.device,
+        )
+        info_nce = (info_nce * row_weight).mean()
+    loss = info_nce
 
-    def cosines(query, passage):
+    def cosines(query, passage, edges):
+        row_ix = torch.tensor([r for r, _ in edges], device=q.device)
+        neg_ix = torch.tensor([len(rows) + n for _, n in edges], device=q.device)
         query = query.float()[row_ix]
         passage = passage.float()
         return (query * passage[row_ix]).sum(-1), (query * passage[neg_ix]).sum(-1)
 
-    return loss + margin_mse_weight * margin_mse_loss(
-        *cosines(q, p), *cosines(teacher_q, teacher_p)
-    )
+    if teacher_score_scale is None:
+        if teacher is None or not margin_edges:
+            return loss
+        with torch.no_grad():
+            teacher_q, teacher_p = encode(
+                teacher[0], teacher[1], *teacher_prefixes, pooling=teacher_pooling
+            )
+        teacher_pos, teacher_neg = cosines(teacher_q, teacher_p, margin_edges)
+        student_pos, student_neg = cosines(q, p, margin_edges)
+        return loss + margin_mse_weight * margin_mse_loss(
+            student_pos, student_neg, teacher_pos, teacher_neg
+        )
+    if not margin_edges:
+        return loss
+    if margin_mse_weight:
+        teacher_pos = torch.tensor(
+            [
+                teacher_score_scale * (stored[r][0] - stored[r][1][negatives[n]])
+                for r, n in margin_edges
+            ],
+            device=q.device,
+        )
+        student_pos, student_neg = cosines(q, p, margin_edges)
+        loss = loss + margin_mse_weight * margin_mse_loss(
+            student_pos, student_neg, teacher_pos, torch.zeros_like(teacher_pos)
+        )
+    if listwise_kd_weight:
+        lists: dict[int, list[tuple[int, float]]] = defaultdict(list)
+        for r, n in margin_edges:
+            lists[r].append((len(rows) + n, stored[r][1][negatives[n]]))
+        width = 1 + max(map(len, lists.values()))
+        index = torch.zeros((len(lists), width), dtype=torch.long)
+        valid = torch.zeros((len(lists), width), dtype=torch.bool)
+        teacher_logits = torch.zeros((len(lists), width))
+        for i, (r, candidates) in enumerate(lists.items()):
+            index[i, : 1 + len(candidates)] = torch.tensor([r, *(c for c, _ in candidates)])
+            valid[i, : 1 + len(candidates)] = True
+            teacher_logits[i, : 1 + len(candidates)] = torch.tensor(
+                [stored[r][0], *(s for _, s in candidates)]
+            )
+        row_ix = torch.tensor(list(lists), device=q.device)
+        index, valid = index.to(q.device), valid.to(q.device)
+        student_logits = (q.float()[row_ix].unsqueeze(1) * p.float()[index]).sum(-1)
+        loss = loss + listwise_kd_weight * listwise_kd_loss(
+            student_logits / temperature, teacher_logits.to(q.device) / kd_temperature, valid
+        )
+    return loss
 
 
 def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.array:
-    """Return ``size`` row indexes with sources drawn uniformly, round-robin per cycle.
-
-    Each cycle visits every source once in a freshly shuffled order; rows come from
-    shuffled per-source pools that reshuffle when exhausted.
-    """
     pools: dict[int, array.array] = defaultdict(lambda: array.array("Q"))
     for index, source in enumerate(row_sources):
         pools[source].append(index)
@@ -643,7 +723,6 @@ def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.a
 
 
 def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefixes):
-    """Cache ``model``'s current anchor embeddings; return a per-batch retention loss."""
     import torch
 
     from src.bangla_embeddings.losses import english_retention_loss

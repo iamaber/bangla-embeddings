@@ -1,5 +1,3 @@
-"""Offline tests for the compact student training pipeline."""
-
 from __future__ import annotations
 
 import hashlib
@@ -286,9 +284,9 @@ def test_parallel_distillation_trains_both_sides_against_target(
     assert with_relation.item() > direct.item()
 
 
-def test_aligned_projection_recovers_rotated_student_and_keeps_teacher_geometry() -> None:
+def test_pca_procrustes_projection_recovers_rotated_student_and_keeps_teacher_geometry() -> None:
     torch = pytest.importorskip("torch")
-    from scripts.distill_student import aligned_projection
+    from scripts.distill_student import pca_procrustes_projection
 
     generator = torch.Generator().manual_seed(0)
     subspace = torch.linalg.qr(torch.randn(12, 8, generator=generator)).Q.T
@@ -296,11 +294,11 @@ def test_aligned_projection_recovers_rotated_student_and_keeps_teacher_geometry(
     latent = torch.nn.functional.normalize(torch.randn(64, 8, generator=generator), dim=-1)
     teacher = latent @ subspace
     student = latent @ rotation
-    projection, energy = aligned_projection(teacher, student)
+    projection, energy = pca_procrustes_projection(teacher, student)
     assert energy == pytest.approx(1.0)
     assert torch.allclose(teacher @ projection, student, atol=1e-5)
     narrow = teacher[:, :4]
-    lifted, energy = aligned_projection(narrow, student)
+    lifted, energy = pca_procrustes_projection(narrow, student)
     assert energy == pytest.approx(1.0)
     assert torch.allclose((narrow @ lifted) @ (narrow @ lifted).T, narrow @ narrow.T, atol=1e-5)
 
@@ -508,7 +506,7 @@ def test_encode_texts_pools_cls_or_masked_mean() -> None:
         return pooled[0].tolist()
 
     assert encode("cls") == pytest.approx([0.6, 0.8])
-    mean = [2.0 / math.sqrt(8.0), 2.0 / math.sqrt(8.0)]  # padding row excluded
+    mean = [2.0 / math.sqrt(8.0), 2.0 / math.sqrt(8.0)]
     assert encode("mean") == pytest.approx(mean)
 
 
@@ -560,7 +558,14 @@ def test_teacher_ensemble_cosines_are_the_weighted_teacher_cosines(
         distill_student.Teacher("e5", None, "mean", 0.25),
         distill_student.Teacher("bge", None, "cls", 0.75),
     ]
-    joint = distill_student.encode_teachers(teachers, ["t"] * 5, device="cpu", max_length=8)
+    joint = distill_student.encode_teachers(
+        teachers,
+        ["t"] * 5,
+        device="cpu",
+        max_length=8,
+        indexes=list(range(5)),
+        default_prefix_mode="none",
+    )
     expected = 0.25 * embeddings["e5"] @ embeddings["e5"].T + 0.75 * (
         embeddings["bge"] @ embeddings["bge"].T
     )
@@ -602,10 +607,8 @@ def _train_two_steps(tmp_path: Path, args) -> tuple[int, float]:
         return run_training(model, data, args, prepare_training("cpu", "fp32", 42), loss_fn)
 
 
-def test_training_without_wandb_project_never_imports_wandb(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(sys.modules, "wandb", None)  # any import would raise
+@pytest.mark.usefixtures("block_wandb_import")
+def test_training_without_wandb_project_never_imports_wandb(tmp_path: Path) -> None:
     assert _train_two_steps(tmp_path, _wandb_training_args())[0] == 2
 
 
@@ -654,7 +657,7 @@ def test_cpu_training_stages(
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     from scripts import distill_student, train_teacher
-    from scripts.train_student_contrastive import main as student_main  # type: ignore[import-not-found]
+    from scripts.train_student_contrastive import main as student_main
     from scripts.train_teacher import main as teacher_main
     from src.bangla_embeddings.student import export_student_hf_tokenizer
 
@@ -864,6 +867,37 @@ def test_cpu_training_stages(
                 ]
             )
         assert mismatch_exc.value.code == 2
+        refit_dir = tmp_path / "distilled-refit-proj"
+        distill_student.main(
+            [
+                "--output-dir",
+                str(refit_dir),
+                "--distill-data",
+                str(text),
+                "--teacher",
+                str(teacher_out),
+                "--teacher",
+                str(teacher_out),
+                "--teacher-prefix-mode",
+                "e5_mixed",
+                "--teacher-prefix-mode",
+                "none",
+                "--preset",
+                "tiny",
+                "--resume-from",
+                str(student_out),
+                "--refit-projection",
+                *common,
+            ]
+        )
+        refit_manifest = _assert_finite_manifest(refit_dir, "distill")
+        assert refit_manifest["teacher_projection"]["init"] == "pca_procrustes"
+        assert refit_manifest["teacher_projection"]["teacher_dim"] == 64
+        assert [t["dtype"] for t in refit_manifest["models"]["teachers"]] == ["fp32", "fp32"]
+        assert [t["prefix_mode"] for t in refit_manifest["models"]["teachers"]] == [
+            "e5_mixed",
+            "none",
+        ]
         weight_before = (
             transformers.RobertaModel.from_pretrained(student_out, add_pooling_layer=False)
             .embeddings.word_embeddings.weight.detach()
@@ -897,7 +931,7 @@ def test_cpu_training_stages(
             student_out / "model.safetensors"
         )
         assert "teacher" in final_manifest["models"]
-        assert capsys.readouterr().out.count("step 1/1") == 4
+        assert capsys.readouterr().out.count("step 1/1") == 5
         assert not torch.equal(
             weight_before,
             transformers.RobertaModel.from_pretrained(
@@ -1234,3 +1268,94 @@ def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
     resume_info = resumed_manifest["models"]["student"]["resume_from"]
     assert resume_info["path"] == str(out_dir.resolve())
     assert "model.safetensors" in resume_info["files"]
+
+
+def test_per_teacher_prefix_mode_and_contrastive_skip_banglish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts import distill_student, train_teacher
+
+    seen: dict[str, list[str]] = {}
+
+    def fake_encode(model, _tok, texts, *, device, max_length, pooling="mean"):
+        seen.setdefault(model, []).extend(texts)
+        vec = torch.ones((len(texts), 4), dtype=torch.float32, requires_grad=(model == "student"))
+        return torch.nn.functional.normalize(vec, dim=-1)
+
+    monkeypatch.setattr(distill_student, "encode_texts", fake_encode)
+    teachers = [
+        distill_student.Teacher("e5", None, "mean", 0.5, "e5_mixed"),
+        distill_student.Teacher("bge", None, "cls", 0.5, "none"),
+    ]
+    rows = [{"text": "hello", "source": "s"}, {"text": "world", "source": "s"}]
+    distill_student.distillation_batch_loss(
+        "student",
+        None,
+        teachers,
+        rows,
+        [0, 1],
+        device="cpu",
+        max_length=16,
+        projection=torch.eye(8, 4),
+        prefix_mode="e5_mixed",
+        mse_weight=1.0,
+        cos_weight=0.0,
+        sim_weight=0.0,
+    )
+    assert seen["student"] == ["query: hello", "passage: world"]
+    assert seen["e5"] == ["query: hello", "passage: world"]
+    assert seen["bge"] == ["hello", "world"]
+
+    teacher_calls: list[tuple[list[str], str]] = []
+
+    def fake_contrastive_encode(model, _tok, texts, *, device, max_length, pooling="mean"):
+        if model == "teacher":
+            teacher_calls.append((list(texts), pooling))
+        base = torch.arange(len(texts) * 4, dtype=torch.float32).reshape(len(texts), 4) + 1.0
+        if model == "student":
+            base = base.requires_grad_(True)
+        return torch.nn.functional.normalize(base, dim=-1)
+
+    monkeypatch.setattr(train_teacher, "encode_texts", fake_contrastive_encode)
+    banglish_only = [
+        {"query": "ami", "positive": "আমি", "negatives": ["তুমি"], "lang": "banglish", "source": "s"}
+    ]
+    train_teacher.contrastive_batch_loss(
+        "student",
+        None,
+        banglish_only,
+        device="cpu",
+        max_length=16,
+        temperature=0.05,
+        max_negatives=1,
+        prefixes=train_teacher.E5_PREFIXES,
+        teacher=("teacher", None),
+        teacher_pooling="cls",
+        teacher_prefixes=("", ""),
+        teacher_skip_banglish=True,
+        margin_mse_weight=0.5,
+    )
+    assert teacher_calls == []
+
+    mixed = [
+        *banglish_only,
+        {"query": "who", "positive": "ans", "negatives": ["bad"], "lang": "en", "source": "s"},
+    ]
+    train_teacher.contrastive_batch_loss(
+        "student",
+        None,
+        mixed,
+        device="cpu",
+        max_length=16,
+        temperature=0.05,
+        max_negatives=1,
+        prefixes=train_teacher.E5_PREFIXES,
+        teacher=("teacher", None),
+        teacher_pooling="cls",
+        teacher_prefixes=("", ""),
+        teacher_skip_banglish=True,
+        margin_mse_weight=0.5,
+    )
+    assert len(teacher_calls) == 2
+    assert teacher_calls[0] == (["ami", "who"], "cls")

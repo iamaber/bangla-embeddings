@@ -7,7 +7,8 @@ Reports nDCG@10 / recall@10 / recall@100 for each and the per-text cosine betwee
 split by token length. Student checkpoints get the frozen-protocol score, passage
 anisotropy, and (with a teacher head) the cosine to the teacher by length.
 
-    modal run scripts/modal_run.py::run --gpu l4 --cmd 'python -m scripts.diagnose_teacher_space'
+    uv run python scripts/colab_run.py start --session bnc-1 --name diagnose \\
+        --cmd 'python -m scripts.diagnose_teacher_space'
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import json
 import random
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -32,6 +34,12 @@ E5 = ("intfloat/multilingual-e5-base", "d128750597153bb5987e10b1c3493a34e5a4502a
 BUCKETS = ((0, 64), (64, 128), (128, 256), (256, 512), (512, 10**9))
 E5_PREFIX = ("query: ", "passage: ")
 NO_PREFIX = ("", "")
+
+
+class TrainVariant(NamedTuple):
+    pooling: str
+    prefixes: tuple[str, str]
+    max_length: int
 
 
 def sample_slice(n_queries: int, n_random: int, seed: int):
@@ -72,7 +80,6 @@ def eval_path(model, pooling, prefixes, texts):
 
 
 def train_path(model, revision, variants, texts):
-    """``variants``: name -> (pooling, prefixes, max_length); returns name -> [q, d]."""
     import torch
 
     net, tok, _ = load_hf(model, revision, device="cuda")
@@ -180,10 +187,10 @@ def main(argv=None):
         ref = eval_path(model, pooling, eval_prefixes, texts)
         score(f"{name} eval-path", *ref)
         variants = {
-            "train-path (prefix, 256)": (pooling, E5_PREFIX, 256),
-            "train-path (prefix, 512)": (pooling, E5_PREFIX, 512),
-            "train-path (no prefix, 256)": (pooling, NO_PREFIX, 256),
-            "train-path (no prefix, 512)": (pooling, NO_PREFIX, 512),
+            "train-path (prefix, 256)": TrainVariant(pooling, E5_PREFIX, 256),
+            "train-path (prefix, 512)": TrainVariant(pooling, E5_PREFIX, 512),
+            "train-path (no prefix, 256)": TrainVariant(pooling, NO_PREFIX, 256),
+            "train-path (no prefix, 512)": TrainVariant(pooling, NO_PREFIX, 512),
         }
         embs, tok = train_path(model, revision, variants, texts)
         teacher_train[name] = embs["train-path (prefix, 256)"]
@@ -201,17 +208,20 @@ def main(argv=None):
             }
         teacher_train[name + "-lengths"] = d_len
 
-    # Weighted e5 + bge-m3 targets: cosine = (1 - w) * cos_e5 + w * cos_bge.
+    import torch
+
+    from scripts.distill_student import combine_teacher_embeddings, pca_procrustes_projection
+
     ensembles = {}
     for weight in (0.25, 0.5, 0.75):
         parts = [
-            np.concatenate(
-                (
-                    np.sqrt(1 - weight) * teacher_train["e5-base"][i],
-                    np.sqrt(weight) * teacher_train["bge-m3"][i],
-                ),
-                axis=1,
-            )
+            combine_teacher_embeddings(
+                [
+                    torch.from_numpy(teacher_train["e5-base"][i].astype(np.float64)),
+                    torch.from_numpy(teacher_train["bge-m3"][i].astype(np.float64)),
+                ],
+                [1 - weight, weight],
+            ).numpy()
             for i in (0, 1)
         ]
         ensembles[weight] = [p / np.linalg.norm(p, axis=1, keepdims=True) for p in parts]
@@ -223,16 +233,11 @@ def main(argv=None):
             continue
         name = Path(path).name
         score(f"{name} eval-path", *eval_path(path, "mean", E5_PREFIX, texts))
-        train, _ = train_path(path, None, {"t": ("mean", E5_PREFIX, 256)}, texts)
+        train, _ = train_path(path, None, {"t": TrainVariant("mean", E5_PREFIX, 256)}, texts)
         q, d = train["t"]
         score(f"{name} train-path (prefix, 256)", q, d)
-        # Best orthogonal fit of this student to each ensemble target (fit on the slice).
-        import torch
-
-        from scripts.distill_student import aligned_projection
-
         for weight, (_, ens_d) in ensembles.items():
-            proj, _ = aligned_projection(torch.from_numpy(ens_d), torch.from_numpy(d))
+            proj, _ = pca_procrustes_projection(torch.from_numpy(ens_d), torch.from_numpy(d))
             fitted = ens_d @ proj.numpy()
             report.setdefault("student_vs_ensemble_cos", {})[f"{name} bge weight {weight}"] = round(
                 float(np.mean(np.sum(fitted * d, axis=1) / np.linalg.norm(fitted, axis=1))), 4
@@ -267,7 +272,6 @@ def main(argv=None):
             report.setdefault("student_vs_teacher_cos", {})[f"{name} vs e5-base"] = by_length(
                 d, target[1], lengths
             )
-        # Relational agreement: correlation of passage-passage similarity with the teacher's.
         for teacher in ("bge-m3", "e5-base"):
             t = teacher_train[teacher][1][:1500]
             s = d[:1500]

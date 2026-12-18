@@ -1,7 +1,7 @@
 """Contrastively fine-tune a validated distilled bn-bpe-28k student.
 
-For Colab use ``uv sync --extra eval --extra dev``, audited local JSONL files,
-and ignored/external checkpoint storage; limited VRAM: batch size 2, accumulation 8.
+For Colab, use ``uv sync --extra eval --extra dev``, audited local JSONL files, and
+ignored or external checkpoint storage. For limited VRAM, use batch size 2 and accumulation 8.
 """
 
 from __future__ import annotations
@@ -14,9 +14,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from scripts.eval_retrieval import POOLING_CHOICES  # noqa: E402
 from scripts.train_teacher import (  # noqa: E402
     E5_PREFIXES,
     _manifest,
+    add_teacher_dtype_arg,
     add_training_args,
     contrastive_batch_loss,
     hyperparameters,
@@ -25,6 +27,7 @@ from scripts.train_teacher import (  # noqa: E402
     make_anchor_retention,
     open_jsonl,
     prepare_training,
+    resolve_teacher_dtype,
     run_training,
     save_checkpoint,
     validate_args,
@@ -51,14 +54,63 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--english-retention-weight", type=float, default=0.15)
     parser.add_argument(
         "--teacher",
-        help="frozen E5-style teacher for margin MSE; it encodes with 'query: '/'passage: '",
+        help="frozen teacher for margin MSE on mined negatives",
     )
     parser.add_argument("--teacher-revision")
+    add_teacher_dtype_arg(parser)
+    parser.add_argument(
+        "--teacher-pooling",
+        choices=POOLING_CHOICES,
+        default="mean",
+        help="teacher pooling mode: mean for E5, or cls for BAAI/bge-m3",
+    )
+    parser.add_argument(
+        "--teacher-prefix-mode",
+        choices=("e5", "none"),
+        default="e5",
+        help="query/passage prefixes used by the teacher: e5, or none for BGE-M3",
+    )
+    parser.add_argument(
+        "--teacher-skip-banglish",
+        action="store_true",
+        help="apply teacher margin MSE only to non-Banglish rows, where teachers are strong",
+    )
     parser.add_argument(
         "--margin-mse-weight",
         type=float,
         default=0.0,
-        help="weight of teacher cosine-margin MSE on mined negatives; positive needs --teacher",
+        help="weight of teacher margin MSE on mined negatives; positive needs --teacher, or "
+        "--teacher-scores stored",
+    )
+    parser.add_argument(
+        "--teacher-scores",
+        choices=("live", "stored"),
+        default="live",
+        help="live: encode with --teacher; stored: use each row's teacher_pos_score and "
+        "teacher_neg_scores (scripts/score_reranker.py), loading no teacher; rows without "
+        "scores use InfoNCE only",
+    )
+    parser.add_argument(
+        "--teacher-score-scale",
+        type=float,
+        default=0.05,
+        help="stored mode: multiplier mapping stored teacher margins (reranker logits) to "
+        "student cosine margins; 0.05 matches the default InfoNCE temperature, so stored "
+        "logits act as the student's temperature-scaled logits",
+    )
+    parser.add_argument(
+        "--listwise-kd-weight",
+        type=float,
+        default=0.0,
+        help="stored mode: weight of KL(softmax(teacher/--kd-temperature) || "
+        "softmax(student cos/--temperature)) over each scored row's positive and negatives",
+    )
+    parser.add_argument("--kd-temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--info-nce-weight",
+        type=float,
+        default=1.0,
+        help="stored mode: InfoNCE weight on teacher-scored rows; unscored rows keep 1.0",
     )
     parser.add_argument(
         "--prefix-mode",
@@ -72,11 +124,25 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--temperature must be positive and finite")
     if args.max_negatives < 0:
         parser.error("--max-negatives must be nonnegative")
-    for name in ("english_retention_weight", "margin_mse_weight"):
+    for name in (
+        "english_retention_weight",
+        "margin_mse_weight",
+        "listwise_kd_weight",
+        "info_nce_weight",
+    ):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
-    if args.margin_mse_weight and not args.teacher:
-        parser.error("positive --margin-mse-weight requires --teacher")
+    stored_scores = args.teacher_scores == "stored"
+    if stored_scores and args.teacher:
+        parser.error("--teacher-scores stored loads no teacher; drop --teacher")
+    if not math.isfinite(args.teacher_score_scale) or args.teacher_score_scale <= 0:
+        parser.error("--teacher-score-scale must be positive and finite")
+    if not math.isfinite(args.kd_temperature) or args.kd_temperature <= 0:
+        parser.error("--kd-temperature must be positive and finite")
+    if args.margin_mse_weight and not (args.teacher or stored_scores):
+        parser.error("positive --margin-mse-weight requires --teacher or --teacher-scores stored")
+    if (args.listwise_kd_weight or args.info_nce_weight != 1.0) and not stored_scores:
+        parser.error("--listwise-kd-weight and --info-nce-weight need --teacher-scores stored")
     try:
         import torch
         import transformers
@@ -99,14 +165,31 @@ def main(argv: list[str] | None = None) -> None:
         )
     teacher = None
     teacher_info = None
-    if args.margin_mse_weight:
+    teacher_prefixes = E5_PREFIXES if args.teacher_prefix_mode == "e5" else ("", "")
+    if (args.margin_mse_weight or args.listwise_kd_weight) and stored_scores:
+        teacher_info = {
+            "scores": "stored",
+            "score_scale": args.teacher_score_scale,
+            "listwise_kd_weight": args.listwise_kd_weight,
+            "kd_temperature": args.kd_temperature,
+            "info_nce_weight": args.info_nce_weight,
+            "skip_banglish": args.teacher_skip_banglish,
+        }
+    elif args.margin_mse_weight:
+        teacher_dtype = resolve_teacher_dtype(args.teacher_dtype, runtime[0])
         teacher_model, teacher_tok, teacher_info = load_hf(
-            args.teacher, args.teacher_revision, device=runtime[0]
+            args.teacher, args.teacher_revision, device=runtime[0], dtype=teacher_dtype
         )
         for p in teacher_model.parameters():
             p.requires_grad_(False)
         teacher_model.eval()
         teacher = (teacher_model, teacher_tok)
+        teacher_info = teacher_info | {
+            "pooling": args.teacher_pooling,
+            "prefix_mode": args.teacher_prefix_mode,
+            "skip_banglish": args.teacher_skip_banglish,
+            "dtype": args.teacher_dtype,
+        }
     data_manifest = _manifest(args)
 
     def loss_fn(rows, indexes):
@@ -120,7 +203,14 @@ def main(argv: list[str] | None = None) -> None:
             max_negatives=args.max_negatives,
             prefixes=prefixes,
             teacher=teacher,
+            teacher_pooling=args.teacher_pooling,
+            teacher_prefixes=teacher_prefixes,
+            teacher_skip_banglish=args.teacher_skip_banglish,
             margin_mse_weight=args.margin_mse_weight,
+            teacher_score_scale=args.teacher_score_scale if stored_scores else None,
+            listwise_kd_weight=args.listwise_kd_weight,
+            kd_temperature=args.kd_temperature,
+            info_nce_weight=args.info_nce_weight,
         )
         if retention is None:
             return loss

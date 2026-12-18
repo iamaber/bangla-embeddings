@@ -1,5 +1,3 @@
-"""Pinned bn-bpe-28k tokenizer and compact RoBERTa student helpers."""
-
 from __future__ import annotations
 
 import json
@@ -16,8 +14,6 @@ _BYTE_FALLBACK_TOKEN = re.compile(r"<0x([0-9A-F]{2})>")
 
 @dataclass(frozen=True, slots=True)
 class StudentConfig:
-    """Dimensions and token IDs for one compact student preset."""
-
     num_hidden_layers: int
     hidden_size: int
     num_attention_heads: int
@@ -165,8 +161,13 @@ def mean_pool_and_normalize(hidden_states: Any, attention_mask: Any) -> Any:
 def _source_piece_encoder(source_tokenizer: Any) -> Callable[[str], list[int]]:
     from tokenizers.pre_tokenizers import Metaspace, Sequence, WhitespaceSplit
 
+    def encode_with_source(piece: str) -> list[int]:
+        return source_tokenizer.encode(piece, add_special_tokens=False)
+
     backend = getattr(source_tokenizer, "backend_tokenizer", None)
-    pre_tokenizer = getattr(backend, "pre_tokenizer", None)
+    if backend is None:
+        return encode_with_source
+    pre_tokenizer = backend.pre_tokenizer
     if isinstance(pre_tokenizer, Sequence):
         components = list(pre_tokenizer)
         if (
@@ -185,7 +186,7 @@ def _source_piece_encoder(source_tokenizer: Any) -> Callable[[str], list[int]]:
             split=pre_tokenizer.split,
         )
         return lambda piece: backend.encode(piece, add_special_tokens=False).ids
-    return lambda piece: source_tokenizer.encode(piece, add_special_tokens=False)
+    return encode_with_source
 
 
 def init_student_from_pretrained(
