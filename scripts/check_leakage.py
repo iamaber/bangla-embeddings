@@ -338,9 +338,30 @@ def _iter_source_records(sources_dir: Path, rel_name: str) -> Iterable[tuple[str
             yield ("review", row["id"], row["text"])
     if (src_dir / "pairs.jsonl").is_file():
         for row in iter_jsonl_or_gz(src_dir / "pairs.jsonl"):
-            yield ("pair_bn", row["id"], row["bn"])
-            other_key = "banglish" if "banglish" in row else "en"
-            yield (f"pair_{other_key}", row["id"], row[other_key])
+            if "bn" in row:
+                yield ("pair_bn", row["id"], row["bn"])
+                other_key = "banglish" if "banglish" in row else "en"
+                yield (f"pair_{other_key}", row["id"], row[other_key])
+            elif "query" in row and "text" in row:
+                yield ("pair_query", row["id"], row["query"])
+                yield ("pair_text", row["id"], row["text"])
+                title = row.get("title")
+                if isinstance(title, str) and title.strip():
+                    yield ("pair_titled_text", row["id"], f"{title.strip()} | {row['text']}")
+            else:
+                raise ValueError(
+                    f"{src_dir / 'pairs.jsonl'}: expected bn+(en|banglish) or query+text"
+                )
+    if (src_dir / "items.jsonl").is_file():
+        for row in iter_jsonl_or_gz(src_dir / "items.jsonl"):
+            yield ("item_query", row["id"], row["query"])
+            title = row.get("title")
+            clean_title = title.strip() if isinstance(title, str) and title.strip() else ""
+            for idx, passage in enumerate(row.get("passages", ())):
+                pid = f"{row['id']}#{idx}"
+                yield ("item_passage", pid, passage)
+                if clean_title:
+                    yield ("item_titled_passage", pid, f"{clean_title} | {passage}")
     if (src_dir / "queries.jsonl").is_file():
         for row in iter_jsonl_or_gz(src_dir / "queries.jsonl"):
             yield ("query", row["id"], row["text"])
@@ -360,6 +381,9 @@ def run_audit(
         "openslr53-bn",
         "ecomreviews-bd",
         "wands-en",
+        "esci-en",
+        "swim-ir-bn",
+        "tydiqa-bn",
     ]
     results: dict[str, Any] = {}
     for rel_name in train_candidates:

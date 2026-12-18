@@ -202,3 +202,399 @@ def test_stored_mode_trains_tiny_student_on_rows_without_scores(tmp_path: Path) 
         assert torch.isfinite(mixed_grad).all() and mixed_grad.abs().sum() > 0
     finally:
         torch.set_num_threads(old_threads)
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_error"),
+    [
+        (["--teacher-scores", "stored"], "--margin-mse-weight or --listwise-kd-weight"),
+        (
+            ["--teacher-scores", "stored", "--info-nce-weight", "0.5"],
+            "--margin-mse-weight or --listwise-kd-weight",
+        ),
+        (
+            ["--teacher-scores", "stored", "--listwise-kd-weight", "1.0", "--max-negatives", "0"],
+            "--max-negatives > 0",
+        ),
+        (
+            ["--teacher-scores", "stored", "--margin-mse-weight", "0.5", "--max-negatives", "0"],
+            "--max-negatives > 0",
+        ),
+        (
+            ["--teacher", "some/model", "--margin-mse-weight", "0.5", "--max-negatives", "0"],
+            "--max-negatives > 0",
+        ),
+        (
+            [
+                "--teacher-scores",
+                "stored",
+                "--listwise-kd-weight",
+                "1.0",
+                "--teacher-revision",
+                "abc123",
+            ],
+            "--teacher-revision",
+        ),
+        (
+            [
+                "--teacher-scores",
+                "stored",
+                "--listwise-kd-weight",
+                "1.0",
+                "--teacher-dtype",
+                "bf16",
+            ],
+            "--teacher-dtype",
+        ),
+        (
+            [
+                "--teacher-scores",
+                "stored",
+                "--listwise-kd-weight",
+                "1.0",
+                "--teacher",
+                "some/model",
+            ],
+            "drop --teacher",
+        ),
+    ],
+)
+def test_train_student_contrastive_rejects_invalid_teacher_score_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+    expected_error: str,
+) -> None:
+    from scripts.train_student_contrastive import main as student_main
+
+    argv = [
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--train-data",
+        str(tmp_path / "train.jsonl"),
+        "--student",
+        str(tmp_path / "student"),
+        *extra_args,
+    ]
+    with pytest.raises(SystemExit) as exc:
+        student_main(argv)
+    assert exc.value.code == 2
+    assert expected_error in capsys.readouterr().err
+
+
+def test_null_teacher_scores_treated_as_unscored_and_logged_in_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts import train_student_contrastive, train_teacher
+    from src.bangla_embeddings.student import (
+        STUDENT_PRESETS,
+        StudentConfig,
+        build_student_encoder,
+        export_student_hf_tokenizer,
+    )
+
+    # First verify contrastive_batch_loss treats explicit null teacher_pos_score as unscored.
+    def fake_encode(model, tokenizer, texts, **kwargs):
+        return torch.tensor([VECTORS[t] for t in texts], requires_grad=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(train_teacher, "encode_texts", fake_encode)
+        null_rows = [
+            {
+                "query": "q0",
+                "positive": "p0",
+                "negatives": ["n0", "n1"],
+                "lang": "bn",
+                "teacher_pos_score": None,
+                "teacher_neg_scores": None,
+            },
+            {"query": "q1", "positive": "p1", "negatives": [], "lang": "bn"},
+        ]
+        kwargs = {"device": "cpu", "max_length": 16, "temperature": 0.05, "max_negatives": 7}
+        plain = train_teacher.contrastive_batch_loss(None, None, null_rows, **kwargs).item()
+        stored = train_teacher.contrastive_batch_loss(
+            None,
+            None,
+            null_rows,
+            margin_mse_weight=1.0,
+            listwise_kd_weight=1.0,
+            teacher_score_scale=0.05,
+            **kwargs,
+        ).item()
+        assert stored == pytest.approx(plain, abs=1e-6)
+
+    # End-to-end stored-mode run logs teacher_info in training_manifest.json.
+    monkeypatch.setitem(STUDENT_PRESETS, "tiny", StudentConfig(1, 16, 4))
+    student_dir = tmp_path / "student"
+    export_student_hf_tokenizer(student_dir)
+    build_student_encoder("tiny").save_pretrained(student_dir)
+    train_path = tmp_path / "train.jsonl"
+    train_rows = [
+        {
+            "id": "r1",
+            "query": "বাংলা প্রশ্ন",
+            "positive": "সঠিক উত্তর",
+            "negatives": ["ভুল উত্তর ১", "ভুল উত্তর ২"],
+            "lang": "bn",
+            "source": "miracl-bn-train",
+            "teacher_pos_score": 6.0,
+            "teacher_neg_scores": [1.0, -3.0],
+        },
+        {
+            "id": "r2",
+            "query": "দ্বিতীয় প্রশ্ন",
+            "positive": "দ্বিতীয় উত্তর",
+            "negatives": ["অন্য ভুল উত্তর"],
+            "lang": "bn",
+            "source": "miracl-bn-train",
+            "teacher_pos_score": None,
+            "teacher_neg_scores": None,
+        },
+    ]
+    train_path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in train_rows), encoding="utf-8"
+    )
+    out_dir = tmp_path / "out"
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        train_student_contrastive.main(
+            [
+                "--output-dir",
+                str(out_dir),
+                "--train-data",
+                str(train_path),
+                "--student",
+                str(student_dir),
+                "--teacher-scores",
+                "stored",
+                "--listwise-kd-weight",
+                "1.0",
+                "--info-nce-weight",
+                "0.5",
+                "--max-negatives",
+                "2",
+                "--batch-size",
+                "2",
+                "--grad-accum-steps",
+                "1",
+                "--epochs",
+                "2",
+                "--max-steps",
+                "1",
+                "--max-length",
+                "16",
+                "--device",
+                "cpu",
+                "--precision",
+                "fp32",
+            ]
+        )
+    finally:
+        torch.set_num_threads(old_threads)
+    manifest = json.loads((out_dir / "training_manifest.json").read_text(encoding="utf-8"))
+    teacher = manifest["models"]["teacher"]
+    assert teacher == {
+        "scores": "stored",
+        "margin_mse_weight": 0.0,
+        "score_scale": 0.05,
+        "listwise_kd_weight": 1.0,
+        "kd_temperature": 1.0,
+        "info_nce_weight": 0.5,
+        "skip_banglish": False,
+    }
+
+
+def test_jsonl_data_validates_teacher_score_fields(tmp_path: Path) -> None:
+    import json
+
+    from scripts.train_teacher import open_jsonl
+
+    valid_path = tmp_path / "valid.jsonl"
+    valid_rows = [
+        {
+            "id": "1",
+            "query": "q1",
+            "positive": "p1",
+            "negatives": ["n1"],
+            "lang": "bn",
+            "source": "s",
+        },
+        {
+            "id": "2",
+            "query": "q2",
+            "positive": "p2",
+            "negatives": ["n1"],
+            "lang": "bn",
+            "source": "s",
+            "teacher_pos_score": None,
+            "teacher_neg_scores": None,
+        },
+        {
+            "id": "3",
+            "query": "q3",
+            "positive": "p3",
+            "negatives": ["n1", "n2"],
+            "lang": "bn",
+            "source": "s",
+            "teacher_pos_score": 4.5,
+            "teacher_neg_scores": [1.0, -2.0],
+        },
+        {
+            "id": "4",
+            "query": "q4",
+            "positive": "p4",
+            "negatives": [],
+            "lang": "bn",
+            "source": "s",
+            "teacher_pos_score": 2.0,
+            "teacher_neg_scores": [],
+        },
+    ]
+    valid_path.write_text("".join(json.dumps(r) + "\n" for r in valid_rows), encoding="utf-8")
+    with open_jsonl(valid_path, schema="contrastive") as data:
+        assert len(data) == 4
+
+    base = {
+        "id": "bad",
+        "query": "q",
+        "positive": "p",
+        "negatives": ["n1", "n2"],
+        "lang": "bn",
+        "source": "s",
+    }
+    bad_cases = [
+        ({**base, "teacher_pos_score": 5.0, "teacher_neg_scores": [1.0]}, "teacher_neg_scores"),
+        ({**base, "teacher_neg_scores": [1.0, 2.0, 3.0]}, "teacher_neg_scores"),
+        ({**base, "teacher_pos_score": 5.0}, "requires teacher_neg_scores"),
+        (
+            {**base, "teacher_pos_score": True, "teacher_neg_scores": [1.0, 2.0]},
+            "teacher_pos_score",
+        ),
+        (
+            {**base, "teacher_pos_score": 5.0, "teacher_neg_scores": [1.0, False]},
+            "teacher_neg_scores",
+        ),
+        ({**base, "teacher_pos_score": 5.0, "teacher_neg_scores": "bad"}, "teacher_neg_scores"),
+    ]
+    for idx, (row, match) in enumerate(bad_cases):
+        bad_path = tmp_path / f"bad_{idx}.jsonl"
+        bad_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            open_jsonl(bad_path, schema="contrastive")
+
+
+def test_score_reranker_drops_failed_and_low_best_rows_without_scored_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import math
+
+    pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from scripts import score_reranker
+
+    inp = tmp_path / "contrastive.jsonl"
+    out = tmp_path / "scored.jsonl"
+    rows = [
+        {
+            "id": "r-ok",
+            "query": "q-ok",
+            "positive": "p-ok",
+            "negatives": ["n-ok"],
+            "lang": "bn",
+            "source": "miracl-bn-train",
+        },
+        {
+            "id": "r-low",
+            "query": "q-low",
+            "positive": "p-low",
+            "negatives": ["n-low"],
+            "lang": "bn",
+            "source": "miracl-bn-train",
+        },
+        {
+            "id": "r-nan",
+            "query": "q-nan",
+            "positive": "p-nan",
+            "negatives": ["n-nan"],
+            "lang": "bn",
+            "source": "miracl-bn-train",
+        },
+        {
+            "id": "r-pass",
+            "query": "q-pass",
+            "positive": "p-pass",
+            "negatives": ["n-pass"],
+            "lang": "en",
+            "source": "esci-en",
+        },
+    ]
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    class _DummyModel:
+        def to(self, **kwargs):
+            return self
+
+        def eval(self):
+            return self
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: object())
+    )
+    monkeypatch.setattr(
+        transformers.AutoModelForSequenceClassification,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **k: _DummyModel()),
+    )
+    score_map = {
+        ("q-ok", "p-ok"): 4.0,
+        ("q-ok", "n-ok"): 1.0,
+        ("q-low", "p-low"): -5.0,
+        ("q-low", "n-low"): -6.0,
+        ("q-nan", "p-nan"): math.nan,
+        ("q-nan", "n-nan"): 1.0,
+    }
+
+    def fake_score_pairs(model, tokenizer, pairs, **kwargs):
+        scores = [score_map[pair] for pair in pairs]
+        errors = sum(math.isnan(s) for s in scores)
+        return scores, errors, 0.01
+
+    monkeypatch.setattr(score_reranker, "score_pairs", fake_score_pairs)
+
+    score_reranker.main(
+        [
+            "--input",
+            str(inp),
+            "--output",
+            str(out),
+            "--sources",
+            "miracl-bn-train",
+            "--langs",
+            "bn",
+            "--min-best-score",
+            "0.0",
+            "--device",
+            "cpu",
+        ]
+    )
+
+    written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in written] == ["r-ok", "r-pass"]
+    assert written[0]["teacher_pos_score"] == pytest.approx(4.0)
+    assert written[0]["teacher_neg_scores"] == [pytest.approx(1.0)]
+    assert written[0]["negatives"] == ["n-ok"]
+    assert "teacher_pos_score" not in written[1]
+
+    manifest = json.loads((tmp_path / "scored.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["filters"]["scored_only"] is False
+    assert manifest["output"]["records"] == 2
+    assert manifest["counts"]["rows_scored"] == 1
+    assert manifest["counts"]["rows_passthrough"] == 1
+    assert manifest["counts"]["low_best_score_rows_dropped"] == 1
+    assert manifest["counts"]["error_rows_dropped"] == 1

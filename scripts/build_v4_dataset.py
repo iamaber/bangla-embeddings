@@ -634,6 +634,17 @@ def build_v4_dataset(
         openslr_manifest = sources_dir / "openslr53-bn" / "manifest.json"
         if openslr_manifest.is_file():
             source_licenses["openslr53-bn-synth"] = _manifest_ref(openslr_manifest, root)
+        retained_sources = {
+            label
+            for meta in files_meta.values()
+            for label, count in meta["retained_sources"].items()
+            if count > 0
+        }
+        source_licenses = {
+            label: info
+            for label, info in sorted(source_licenses.items())
+            if label in retained_sources
+        }
 
         manifest: dict[str, Any] = {
             "allowed_licenses": parent_manifest["allowed_licenses"],

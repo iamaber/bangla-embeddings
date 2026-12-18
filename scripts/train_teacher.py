@@ -190,13 +190,43 @@ class JsonlData:
                 for key in keys:
                     if not isinstance(obj.get(key), str) or not obj[key].strip():
                         raise ValueError(f"{self.path}:{line_no}: {key} must be a nonblank string")
-                if schema == "contrastive" and (
-                    not isinstance(obj.get("negatives"), list)
-                    or any(not isinstance(x, str) or not x.strip() for x in obj["negatives"])
-                ):
-                    raise ValueError(
-                        f"{self.path}:{line_no}: negatives must be a list of nonblank strings"
-                    )
+                if schema == "contrastive":
+                    negatives = obj.get("negatives")
+                    if not isinstance(negatives, list) or any(
+                        not isinstance(x, str) or not x.strip() for x in negatives
+                    ):
+                        raise ValueError(
+                            f"{self.path}:{line_no}: negatives must be a list of nonblank strings"
+                        )
+                    pos_score = obj.get("teacher_pos_score")
+                    neg_scores = obj.get("teacher_neg_scores")
+                    if pos_score is not None and (
+                        not isinstance(pos_score, (int, float))
+                        or isinstance(pos_score, bool)
+                        or not math.isfinite(pos_score)
+                    ):
+                        raise ValueError(
+                            f"{self.path}:{line_no}: teacher_pos_score must be a finite number"
+                        )
+                    if neg_scores is not None and (
+                        not isinstance(neg_scores, list)
+                        or len(neg_scores) != len(negatives)
+                        or any(
+                            not isinstance(x, (int, float))
+                            or isinstance(x, bool)
+                            or not math.isfinite(x)
+                            for x in neg_scores
+                        )
+                    ):
+                        raise ValueError(
+                            f"{self.path}:{line_no}: teacher_neg_scores must be a list of "
+                            "finite numbers matching negatives"
+                        )
+                    if pos_score is not None and neg_scores is None:
+                        raise ValueError(
+                            f"{self.path}:{line_no}: teacher_pos_score requires "
+                            "teacher_neg_scores matching negatives"
+                        )
                 self.offsets.append(offset)
                 self.sources[src] += 1
                 self.row_sources.append(source_codes.setdefault(src, len(source_codes)))
@@ -626,7 +656,7 @@ def contrastive_batch_loss(
                 dict(zip(rows[r]["negatives"], rows[r]["teacher_neg_scores"], strict=True)),
             )
             for r in {r for r, _ in margin_edges}
-            if "teacher_pos_score" in rows[r]
+            if rows[r].get("teacher_pos_score") is not None
         }
         margin_edges = [(r, n) for r, n in margin_edges if r in stored]
     info_nce = info_nce_loss(

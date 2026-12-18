@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import html
 import re
 import sys
@@ -38,7 +39,7 @@ FILES = {
 RAW_DIR = DATA_DIR / "raw" / "esci-data" / REVISION
 OUTPUT_DIR = DATA_SOURCES / "esci-en"
 LOCALE = "us"
-MAX_PRODUCT_CHARS = 300
+MAX_PRODUCT_CHARS = 2400
 GRADES = {"E": 3, "S": 2, "C": 1, "I": 0}
 TAG_RE = re.compile(r"<[^>]+>")
 LETTER_RE = re.compile(r"[^\W\d_]")
@@ -61,9 +62,19 @@ def _cap(text: str, limit: int) -> str:
     return cut.rstrip(" ,;:|-")
 
 
+def _clean_html(text: str | None) -> str:
+    return normalized(TAG_RE.sub(" ", html.unescape(text or "")))
+
+
 def product_text(
-    title: str | None, brand: str | None, bullets: str | None, description: str | None
+    title: str | None,
+    brand: str | None,
+    bullets: str | None,
+    description: str | None,
+    max_chars: int = MAX_PRODUCT_CHARS,
 ) -> str:
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
     title = normalized(title)
     if not title:
         return ""
@@ -71,12 +82,20 @@ def product_text(
     brand = normalized(brand)
     if brand:
         parts.append(f"Brand: {brand}")
-    snippet = next((normalized(b) for b in (bullets or "").split("\n") if normalized(b)), "")
-    if not snippet:
-        snippet = normalized(TAG_RE.sub(" ", html.unescape(description or "")))
-    if snippet:
-        parts.append(f"Details: {snippet}")
-    return _cap(" | ".join(parts), MAX_PRODUCT_CHARS)
+    bullet_lines = list(
+        dict.fromkeys(b for line in (bullets or "").splitlines() if (b := _clean_html(line)))
+    )
+    if bullet_lines:
+        parts.append(f"Details: {'; '.join(bullet_lines)}")
+    desc = _clean_html(description)
+    if (
+        desc
+        and desc not in bullet_lines
+        and desc != "; ".join(bullet_lines)
+        and desc != " ".join(bullet_lines)
+    ):
+        parts.append(f"Description: {desc}")
+    return _cap(" | ".join(parts), max_chars)
 
 
 def download(name: str, sha256: str) -> Path:
@@ -93,7 +112,18 @@ def download(name: str, sha256: str) -> Path:
     return path
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Stage Amazon ESCI (US English) source files.")
+    parser.add_argument(
+        "--max-product-chars",
+        type=int,
+        default=MAX_PRODUCT_CHARS,
+        help=f"maximum characters per formatted product text (default: {MAX_PRODUCT_CHARS})",
+    )
+    args = parser.parse_args(argv)
+    if args.max_product_chars <= 0:
+        parser.error("--max-product-chars must be positive")
+
     paths = {name: download(name, sha) for name, sha in FILES.items()}
 
     examples = pq.read_table(
@@ -120,7 +150,7 @@ def main() -> None:
         ):
             if locale != LOCALE or pid not in judged_products:
                 continue
-            text = product_text(title, brand, bullets, desc)
+            text = product_text(title, brand, bullets, desc, max_chars=args.max_product_chars)
             if text and is_english(text):
                 products[pid] = text
 
@@ -171,9 +201,10 @@ def main() -> None:
         "split": "train+test of the upstream large_version (both used for training only)",
         "grade_scale": sorted(GRADES.values()),
         "label_grades": GRADES,
+        "max_product_chars": args.max_product_chars,
         "product_text": (
-            f"'Title: <title> | Brand: <brand> | Details: <first bullet or description>', "
-            f"capped at {MAX_PRODUCT_CHARS} chars"
+            "'Title: <title> | Brand: <brand> | Details: <bullets> | Description: <description>', "
+            f"capped at {args.max_product_chars} chars"
         ),
         "inputs": [
             {

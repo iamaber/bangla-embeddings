@@ -135,6 +135,18 @@ def main(argv: list[str] | None = None) -> None:
     stored_scores = args.teacher_scores == "stored"
     if stored_scores and args.teacher:
         parser.error("--teacher-scores stored loads no teacher; drop --teacher")
+    if stored_scores and (args.teacher_revision is not None or args.teacher_dtype != "fp32"):
+        parser.error(
+            "--teacher-scores stored loads no teacher; drop --teacher-revision and --teacher-dtype"
+        )
+    if stored_scores and not (args.margin_mse_weight > 0 or args.listwise_kd_weight > 0):
+        parser.error(
+            "--teacher-scores stored requires positive --margin-mse-weight or --listwise-kd-weight"
+        )
+    if (args.margin_mse_weight > 0 or args.listwise_kd_weight > 0) and args.max_negatives <= 0:
+        parser.error(
+            "positive --margin-mse-weight or --listwise-kd-weight requires --max-negatives > 0"
+        )
     if not math.isfinite(args.teacher_score_scale) or args.teacher_score_scale <= 0:
         parser.error("--teacher-score-scale must be positive and finite")
     if not math.isfinite(args.kd_temperature) or args.kd_temperature <= 0:
@@ -166,9 +178,10 @@ def main(argv: list[str] | None = None) -> None:
     teacher = None
     teacher_info = None
     teacher_prefixes = E5_PREFIXES if args.teacher_prefix_mode == "e5" else ("", "")
-    if (args.margin_mse_weight or args.listwise_kd_weight) and stored_scores:
+    if stored_scores:
         teacher_info = {
             "scores": "stored",
+            "margin_mse_weight": args.margin_mse_weight,
             "score_scale": args.teacher_score_scale,
             "listwise_kd_weight": args.listwise_kd_weight,
             "kd_temperature": args.kd_temperature,

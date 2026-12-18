@@ -13,9 +13,11 @@ held-out articles after v4 was built), and appends rows from ``data/sources/esci
 ``parallel_distill.jsonl`` gets no new rows. Every new row uses source label ``esci-en``.
 
 Leakage: a new row is dropped when any of its texts (query, positive, negatives, text) hits
-the eval deny index (incl. the WANDS holdout) or canonically equals a WANDS document or query.
-Per-file added and dropped counts, the ESCI license and source sha256 go into ``manifest.json``
-next to v4's unchanged ``wands_eval_corpus_exclusion`` block.
+the eval deny index (incl. the WANDS holdout) or canonically equals a WANDS document or query,
+or when an ESCI query has token-set Jaccard >= 0.6 with any WANDS query (matching
+``build_esci_graded.near_wands``). Per-file added and dropped counts, the ESCI license and source
+sha256 go into ``manifest.json`` next to v4's unchanged ``wands_eval_corpus_exclusion`` block,
+with ``source_licenses`` pruned to only the source labels retained in the built files.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.build_distill_corpus import _digest, verify_prepared  # noqa: E402
+from scripts.build_esci_graded import WANDS_JACCARD, near_wands, token_set  # noqa: E402
 from scripts.build_v4_dataset import _hash_key, _manifest_ref  # noqa: E402
 from scripts.check_leakage import (  # noqa: E402
     EvalDenyIndex,
@@ -67,12 +70,36 @@ def _wands_digests(sources_dir: Path) -> set[bytes]:
     }
 
 
+def _wands_query_tokens(
+    sources_dir: Path, wands_eval_queries: Path | None = None
+) -> list[frozenset[str]]:
+    """Unique non-empty canonical token sets of all WANDS queries."""
+    paths: list[Path] = []
+    all_queries = sources_dir / "wands-en" / "queries.jsonl"
+    if all_queries.is_file():
+        paths.append(all_queries)
+    if wands_eval_queries is not None and wands_eval_queries.is_file():
+        resolved = wands_eval_queries.resolve()
+        if all(path.resolve() != resolved for path in paths):
+            paths.append(wands_eval_queries)
+    seen: set[frozenset[str]] = set()
+    token_sets: list[frozenset[str]] = []
+    for path in paths:
+        for row in iter_jsonl(path):
+            tokens = token_set(str(row["text"]))
+            if tokens and tokens not in seen:
+                seen.add(tokens)
+                token_sets.append(tokens)
+    return token_sets
+
+
 def build_v5_dataset(
     parent: Path,
     output: Path,
     index: EvalDenyIndex,
     *,
     sources_dir: Path,
+    wands_eval_queries: Path | None = None,
     seed: int = 42,
     max_pairs: int = 40_000,
     max_negatives: int = 4,
@@ -92,9 +119,15 @@ def build_v5_dataset(
         raise ValueError(f"{SOURCE}: license {esci_manifest['license']} not in {allowed}")
 
     wands = _wands_digests(sources_dir)
+    wands_query_tokens = _wands_query_tokens(sources_dir, wands_eval_queries)
+    wands_by_token: dict[str, list[frozenset[str]]] = defaultdict(list)
+    for tokens in wands_query_tokens:
+        for tok in tokens:
+            wands_by_token[tok].append(tokens)
     verdicts: dict[str, str | None] = {}
+    query_verdicts: dict[str, str | None] = {}
 
-    def dirty(text: str) -> str | None:
+    def dirty(text: str, *, is_query: bool = False) -> str | None:
         """Return the drop reason for ``text`` (cached), or None when clean."""
         if text not in verdicts:
             if _digest(text) in wands:
@@ -103,7 +136,16 @@ def build_v5_dataset(
                 verdicts[text] = "eval_deny"
             else:
                 verdicts[text] = None
-        return verdicts[text]
+        reason = verdicts[text]
+        if reason is not None or not is_query or not wands_query_tokens:
+            return reason
+        if text not in query_verdicts:
+            tokens = token_set(text)
+            candidates = {other for tok in tokens for other in wands_by_token.get(tok, ())}
+            query_verdicts[text] = (
+                "wands_query_jaccard" if candidates and near_wands(tokens, candidates) else None
+            )
+        return query_verdicts[text]
 
     queries = {str(r["id"]): str(r["text"]) for r in iter_jsonl(esci_dir / "queries.jsonl")}
     products = {str(r["id"]): str(r["text"]) for r in iter_jsonl(esci_dir / "documents.jsonl")}
@@ -132,6 +174,10 @@ def build_v5_dataset(
         if len(query) < MIN_QUERY_CHARS or _digest(query) in seen_queries:
             dropped[name]["duplicate_or_short"] += 1
             continue
+        query_reason = dirty(query, is_query=True)
+        if query_reason:
+            dropped[name][query_reason] += 1
+            continue
         pid = ranked(judged[qid]["E"], f"esci:pos:{qid}")[0]
         seen_texts = {_digest(products[p]) for p in judged[qid]["E"]}
         negatives: list[str] = []
@@ -144,9 +190,7 @@ def build_v5_dataset(
             negatives.append(text)
             if len(negatives) >= max_negatives:
                 break
-        reason = next(
-            (r for r in map(dirty, [query, products[pid], *negatives]) if r is not None), None
-        )
+        reason = next((r for r in map(dirty, [products[pid], *negatives]) if r is not None), None)
         if reason:
             dropped[name][reason] += 1
             continue
@@ -171,6 +215,8 @@ def build_v5_dataset(
         salt: str,
         extra: dict[str, str],
         min_chars: int,
+        *,
+        is_query: bool = False,
     ) -> None:
         file_name = names[kind]
         seen = seen_texts[file_name]
@@ -183,7 +229,7 @@ def build_v5_dataset(
             if len(text) < min_chars or dig in seen:
                 dropped[file_name]["duplicate_or_short"] += 1
                 continue
-            reason = dirty(text)
+            reason = dirty(text, is_query=is_query)
             if reason:
                 dropped[file_name][reason] += 1
                 continue
@@ -208,6 +254,7 @@ def build_v5_dataset(
         "esci:anc:q",
         {"role": "query"},
         MIN_QUERY_CHARS,
+        is_query=True,
     )
     add_texts("distill", products, max_distill_products, "esci-en-p", "esci:dst:p", {}, 1)
     add_texts(
@@ -218,6 +265,7 @@ def build_v5_dataset(
         "esci:dst:q",
         {},
         MIN_DISTILL_QUERY_CHARS,
+        is_query=True,
     )
 
     # Re-filter parent rows with the current eval index (it can outgrow the one v4 was built
@@ -239,13 +287,16 @@ def build_v5_dataset(
             1
             for rows in new_rows.values()
             for row in rows
-            for text in (
-                row.get("text"),
-                row.get("query"),
-                row.get("positive"),
-                *row.get("negatives", ()),
+            for text, is_query in (
+                (
+                    row.get("text"),
+                    row.get("role") == "query" or str(row.get("id", "")).startswith("esci-en-q:"),
+                ),
+                (row.get("query"), True),
+                (row.get("positive"), False),
+                *((neg, False) for neg in row.get("negatives", ())),
             )
-            if text is not None and dirty(text) is not None
+            if text is not None and dirty(text, is_query=is_query) is not None
         )
         if texts_left:
             raise ValueError(f"{texts_left} WANDS/eval texts remain in new ESCI rows")
@@ -260,6 +311,21 @@ def build_v5_dataset(
 
         esci_ref = _manifest_ref(esci_dir / "manifest.json", root)
         source_sha256 = {Path(item["url"]).name: item["sha256"] for item in esci_manifest["inputs"]}
+        retained_sources = {
+            label
+            for meta in files_meta.values()
+            for label, count in meta["retained_sources"].items()
+            if count > 0
+        }
+        all_source_licenses = {
+            **parent_manifest["source_licenses"],
+            SOURCE: {**esci_ref, "license_url": esci_manifest["license_url"]},
+        }
+        source_licenses = {
+            label: info
+            for label, info in sorted(all_source_licenses.items())
+            if label in retained_sources
+        }
         manifest: dict[str, Any] = {
             **parent_manifest,
             "eval_items": len(index.items),
@@ -270,10 +336,7 @@ def build_v5_dataset(
             },
             "files": files_meta,
             "parent_rows_removed_by_current_eval_index": parent_removed,
-            "source_licenses": {
-                **parent_manifest["source_licenses"],
-                SOURCE: {**esci_ref, "license_url": esci_manifest["license_url"]},
-            },
+            "source_licenses": source_licenses,
             "esci_en": {
                 "license": esci_manifest["license"],
                 "license_evidence": esci_manifest["license_url"],
@@ -282,6 +345,8 @@ def build_v5_dataset(
                 "seed": seed,
                 "wands_exact_drop_set": "wands-en documents.jsonl + queries.jsonl",
                 "wands_exact_drop_set_size": len(wands),
+                "wands_query_jaccard_threshold": WANDS_JACCARD,
+                "wands_query_jaccard_set_size": len(wands_query_tokens),
                 "added_rows_by_file": {n: len(r) for n, r in new_rows.items()},
                 "dropped_rows_by_file": {n: dict(sorted(c.items())) for n, c in dropped.items()},
             },
@@ -315,7 +380,12 @@ def main(argv: list[str] | None = None) -> int:
         iter_jsonl(wands / "documents.jsonl"),
     )
     manifest = build_v5_dataset(
-        args.parent, args.output, index, sources_dir=args.sources_dir, seed=args.seed
+        args.parent,
+        args.output,
+        index,
+        sources_dir=args.sources_dir,
+        wands_eval_queries=args.wands_eval_queries,
+        seed=args.seed,
     )
     print(json.dumps(manifest["files"], indent=2))
     print("ESCI:", json.dumps(manifest["esci_en"], indent=2))
