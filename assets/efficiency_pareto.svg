@@ -66,10 +66,10 @@
     <text x="470" y="360" text-anchor="middle" class="axis">Total Parameters (Millions)</text>
   </g>
 
-  <!-- Callout arrow from bge-m3 to bangla-embed-base hybrid -->
-  <path d="M 745 190 Q 480 95 224 123" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5,5" opacity="0.75"/>
-  <rect x="415" y="102" width="188" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
-  <text x="509" y="118" text-anchor="middle" class="lblGreen">5.3x smaller • +0.108 overall</text>
+  <!-- Callout arrow from bge-m3 to banglatok-embed-base hybrid -->
+  <path d="M 745 190 Q 470 30 210 109" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5,5" opacity="0.75"/>
+  <rect x="515" y="108" width="188" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="609" y="124" text-anchor="middle" class="lblGreen">5.3x smaller • +0.108 overall</text>
 
   <!-- Data Points:
        e5-base:   278M -> x=413.6, mean=(.5244+.7956+.5838)/3 = 0.6346 -> y=261.8
@@ -94,13 +94,13 @@
   <text x="782" y="188" class="lbl">bge-m3 (567M)</text>
   <text x="782" y="203" class="note">0.744 mean • 2.27 GB</text>
 
-  <!-- bangla-embed-base dense -->
+  <!-- banglatok-embed-base dense -->
   <circle cx="208.4" cy="148.5" r="9.5" fill="#0ea5e9" stroke="#bae6fd" stroke-width="2"/>
-  <text x="226" y="152" class="lblBlue">bangla-embed-base (107M, dense)</text>
+  <text x="226" y="152" class="lblBlue">banglatok-embed-base (107M, dense)</text>
   <text x="226" y="167" class="note">0.825 mean • 427 MB • 8 ms p50</text>
 
-  <!-- bangla-embed-base hybrid -->
+  <!-- banglatok-embed-base hybrid -->
   <circle cx="208.4" cy="123.5" r="11" fill="#10b981" stroke="#a7f3d0" stroke-width="2.5"/>
-  <text x="226" y="119" class="lblGreen">bangla-embed-base + BM25 (107M, hybrid)</text>
+  <text x="226" y="119" class="lblGreen">banglatok-embed-base + BM25 (hybrid)</text>
   <text x="226" y="134" class="note">0.852 mean • 427 MB • beats bge-m3 on all 3 pillars</text>
 </svg>

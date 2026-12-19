@@ -1,7 +1,9 @@
 [project]
+# Internal package distribution name stays `bangla-embeddings` (import `bangla_embeddings`)
+# inside the public `iamaber/banglatok-embed` repository so existing scripts and imports keep working.
 name = "bangla-embeddings"
 version = "0.1.0"
-description = "Retrieval models and dataset pipelines for Bangla, Banglish, English, and code-mixed text."
+description = "Retrieval models (banglatok-embed-base) and dataset pipelines for Bangla, Banglish, English, and code-mixed text."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -11,6 +13,13 @@ dependencies = [
     "pyarrow>=17",
     "tqdm>=4.66",
 ]
+
+[project.urls]
+Homepage = "https://github.com/iamaber/banglatok-embed"
+Repository = "https://github.com/iamaber/banglatok-embed"
+Model = "https://huggingface.co/iamaber/banglatok-embed-base"
+Tokenizer = "https://github.com/iamaber/banglatok"
+Playground = "https://huggingface.co/spaces/iamaber/banglatok-playground"
 
 [project.optional-dependencies]
 eval = [

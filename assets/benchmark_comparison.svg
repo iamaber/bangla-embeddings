@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" role="img" aria-label="Bangla Embeddings Benchmark Comparison (nDCG@10)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" role="img" aria-label="banglatok-embed-base Benchmark Comparison (nDCG@10)">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0d1117"/>
@@ -29,7 +29,7 @@
   <rect x="0.75" y="0.75" width="918.5" height="438.5" rx="13.5" fill="none" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="32" y="38" class="title">bangla-embed-base (107M) vs Multilingual Baselines (up to 567M)</text>
+  <text x="32" y="38" class="title">banglatok-embed-base (107M) vs Multilingual Baselines (up to 567M)</text>
   <text x="32" y="58" class="subtitle">Frozen 8-benchmark retrieval suite (nDCG@10, bf16, max_length=512, WANDS strictly zero-shot held out)</text>
 
   <!-- Legend -->
@@ -44,10 +44,10 @@
     <text x="284" y="10" class="legend">bge-m3 (567M)</text>
 
     <rect x="400" y="0" width="12" height="12" rx="3" fill="url(#oursDense)"/>
-    <text x="418" y="10" class="legend">bangla-embed-base (107M, dense)</text>
+    <text x="418" y="10" class="legend">banglatok-embed-base (107M, dense)</text>
 
     <rect x="636" y="0" width="12" height="12" rx="3" fill="url(#oursHybrid)"/>
-    <text x="654" y="10" class="legend">bangla-embed-base + BM25 (107M, hybrid)</text>
+    <text x="654" y="10" class="legend">banglatok-embed-base + BM25 (hybrid)</text>
   </g>
 
   <!-- Y-axis gridlines: y=370 (0.0) to y=120 (1.0), height=250px -->

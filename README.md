@@ -1,16 +1,17 @@
 <div align="center">
 
-# Bangla embeddings (`bangla-embed-base`)
+# `banglatok-embed` (`banglatok-embed-base`)
 
-A 107M-parameter retrieval embedding model for Bangla, Banglish, English, and code-mixed text.
+A 107M-parameter retrieval embedding model for Bangla, Banglish, English, and code-mixed text, built on the [`banglatok`](https://github.com/iamaber/banglatok) (`bn-bpe-28k`, `v0.6.3`) tokenizer.
 
 427 MB on disk. 5.3x smaller than `BAAI/bge-m3`. Twice the nDCG@10 of `BAAI/bge-m3` on romanized Bengali (`belebele-bn-latn`). Beats `BAAI/bge-m3` on all three retrieval pillars when paired with script-gated BM25.
 
-[![Hugging Face Model](https://img.shields.io/badge/Hugging%20Face-iamaber%2Fbangla--embed--base-FFD21E?style=flat-square)](https://huggingface.co/iamaber/bangla-embed-base)
+[![Hugging Face Model](https://img.shields.io/badge/Hugging%20Face-iamaber%2Fbanglatok--embed--base-FFD21E?style=flat-square)](https://huggingface.co/iamaber/banglatok-embed-base)
+[![Playground](https://img.shields.io/badge/Playground-banglatok--playground-00B4D8?style=flat-square)](https://huggingface.co/spaces/iamaber/banglatok-playground)
 [![Code License: MIT](https://img.shields.io/badge/Code%20License-MIT-blue?style=flat-square)](LICENSE)
 [![Weights License: CC BY-SA 4.0](https://img.shields.io/badge/Weights%20License-CC%20BY--SA%204.0-green?style=flat-square)](https://creativecommons.org/licenses/by-sa/4.0/)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square)](pyproject.toml)
-[![SentenceTransformers](https://img.shields.io/badge/SentenceTransformers-Ready-orange?style=flat-square)](https://huggingface.co/iamaber/bangla-embed-base)
+[![SentenceTransformers](https://img.shields.io/badge/SentenceTransformers-Ready-orange?style=flat-square)](https://huggingface.co/iamaber/banglatok-embed-base)
 [![Tokenizer: banglatok](https://img.shields.io/badge/Tokenizer-bn--bpe--28k-8A2BE2?style=flat-square)](https://github.com/iamaber/banglatok)
 
 <p>
@@ -25,23 +26,25 @@ A 107M-parameter retrieval embedding model for Bangla, Banglish, English, and co
 
 </div>
 
+> **Part of the `banglatok` family.** `iamaber/banglatok-embed-base` uses the pinned `bn-bpe-28k` tokenizer from [banglatok](https://github.com/iamaber/banglatok) (`v0.6.3`). Compare tokenizers interactively in the [Hugging Face playground](https://huggingface.co/spaces/iamaber/banglatok-playground). This repository was renamed from `iamaber/bangla-embeddings` (and the model from `iamaber/bangla-embed-base`); GitHub and Hugging Face automatically redirect the old URLs. The internal Python package stays `src/bangla_embeddings` (`import bangla_embeddings`) so existing scripts and imports keep working.
+
 <p align="center">
-  <img src="assets/benchmark_comparison.svg" alt="Benchmark comparison of bangla-embed-base against multilingual-e5-base, multilingual-e5-large, and bge-m3" width="100%"/>
+  <img src="assets/benchmark_comparison.svg" alt="Benchmark comparison of banglatok-embed-base against multilingual-e5-base, multilingual-e5-large, and bge-m3" width="100%"/>
 </p>
 
 ## Why this model exists
 
 People searching in Bangladesh type Bengali in Latin script (Banglish), native Bengali script, English, and mixed queries. Large multilingual encoders handle native Bengali and English well, yet drop sharply on romanized Bengali. On `belebele-bn-latn`, `BAAI/bge-m3` scores `0.3870` nDCG@10 and `intfloat/multilingual-e5-large` scores `0.3283`.
 
-`iamaber/bangla-embed-base` closes that gap without sacrificing native Bangla or English product retrieval.
+`iamaber/banglatok-embed-base` closes that gap without sacrificing native Bangla or English product retrieval.
 
 - **Compact tokenizer and footprint.** The model uses the pinned 27,760-token `bn-bpe-28k` tokenizer from [banglatok](https://github.com/iamaber/banglatok) instead of a 250k XLM-R vocabulary. That choice cuts embedding parameters from 256M to 21.3M and brings total size to 106.8M parameters (427 MB).
-- **Strong cross-script and native retrieval.** Pure dense `bangla-embed-base` beats `intfloat/multilingual-e5-base` on all 8 benchmarks, beats `intfloat/multilingual-e5-large` on `miracl-bn-dev` (`0.7780` vs `0.7601`), and beats `BAAI/bge-m3` on 5 of 8 benchmarks (including native Bengali `indicqa-bn-eval` at `0.8391` vs `0.8362`, `belebele-bn-latn` at `0.7735` vs `0.3870`, and human Banglish at `0.9946` vs `0.7060`).
-- **Script-gated BM25 hybrid retrieval.** Pairing `bangla-embed-base` with [`src/bangla_embeddings/hybrid.py`](src/bangla_embeddings/hybrid.py) at `--bm25-weight 0.10` lifts Bangla-script mean to `0.8629` (`+0.0139` over `BAAI/bge-m3`) and zero-shot `wands-en` to `0.6985` (`+0.0223` over `BAAI/bge-m3`, or `0.7311` at `w=0.20`). The script gate turns BM25 off for Latin-script Banglish queries searching Bengali passages, so Banglish stays at `0.9946`.
+- **Strong cross-script and native retrieval.** Pure dense `banglatok-embed-base` beats `intfloat/multilingual-e5-base` on all 8 benchmarks, beats `intfloat/multilingual-e5-large` on `miracl-bn-dev` (`0.7780` vs `0.7601`), and beats `BAAI/bge-m3` on 5 of 8 benchmarks (including native Bengali `indicqa-bn-eval` at `0.8391` vs `0.8362`, `belebele-bn-latn` at `0.7735` vs `0.3870`, and human Banglish at `0.9946` vs `0.7060`).
+- **Script-gated BM25 hybrid retrieval.** Pairing `banglatok-embed-base` with [`src/bangla_embeddings/hybrid.py`](src/bangla_embeddings/hybrid.py) at `--bm25-weight 0.10` lifts Bangla-script mean to `0.8629` (`+0.0139` over `BAAI/bge-m3`) and zero-shot `wands-en` to `0.6985` (`+0.0223` over `BAAI/bge-m3`, or `0.7311` at `w=0.20`). The script gate turns BM25 off for Latin-script Banglish queries searching Bengali passages, so Banglish stays at `0.9946`.
 - **Audited data and zero WANDS leakage.** Every training dataset uses a permissive or share-alike license. All 42,994 documents and 480 queries of `wayfair/WANDS` are excluded from training and verified at zero exact and zero 8-word shingle matches.
 
 <p align="center">
-  <img src="assets/efficiency_pareto.svg" alt="Three-pillar mean nDCG@10 versus parameter count for bangla-embed-base and baselines" width="100%"/>
+  <img src="assets/efficiency_pareto.svg" alt="Three-pillar mean nDCG@10 versus parameter count for banglatok-embed-base and baselines" width="100%"/>
 </p>
 
 ## Quick start
@@ -59,7 +62,7 @@ Encode queries with `prompt_name="query"` and documents with `prompt_name="passa
 ```python
 from sentence_transformers import SentenceTransformer
 
-model = SentenceTransformer("iamaber/bangla-embed-base")
+model = SentenceTransformer("iamaber/banglatok-embed-base")
 
 queries = [
     "dhaka theke sylhet train er time koto?",
@@ -93,7 +96,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
-model_id = "iamaber/bangla-embed-base"
+model_id = "iamaber/banglatok-embed-base"
 tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModel.from_pretrained(model_id).eval()
 
@@ -116,13 +119,13 @@ print(float(q @ p.T))
 
 ### Use script-gated hybrid search
 
-Clone this repository to combine dense vectors with [`src/bangla_embeddings/hybrid.py`](src/bangla_embeddings/hybrid.py). The module requires only Python and NumPy.
+Clone this repository to combine dense vectors with [`src/bangla_embeddings/hybrid.py`](src/bangla_embeddings/hybrid.py) (`bangla_embeddings` is the internal Python package inside `banglatok-embed`). The module requires only Python and NumPy.
 
 ```python
 from sentence_transformers import SentenceTransformer
 from bangla_embeddings.hybrid import BM25Index, fuse_scores, is_cross_script_banglish
 
-model = SentenceTransformer("iamaber/bangla-embed-base")
+model = SentenceTransformer("iamaber/banglatok-embed-base")
 docs = [
     "ঢাকা থেকে সিলেটগামী পারাবত এক্সপ্রেস সকাল ৬টা ৩০ মিনিটে ছাড়ে।",
     "শাপলা বাংলাদেশের জাতীয় ফুল।",
@@ -150,14 +153,14 @@ Every score below comes from the frozen 8-benchmark suite (`scripts/benchmark_su
 | `intfloat/multilingual-e5-base` | 278M | 1.11 GB | `0.6346` | `0.5244` | `0.7956` | `0.2312` | `0.5838` |
 | `intfloat/multilingual-e5-large` | 559M | 2.24 GB | `0.7215` | `0.6609` | `0.8388` | `0.3283` | `0.6649` |
 | `BAAI/bge-m3` | 567M | 2.27 GB | `0.7437` | `0.7060` | `0.8490` | `0.3870` | `0.6762` |
-| `iamaber/bangla-embed-base` (dense) | 107M | 427 MB | `0.8253` | `0.9946` | `0.8330` | `0.7735` | `0.6484` |
-| `iamaber/bangla-embed-base` + BM25 (`w=0.10`) | 107M | 427 MB | `0.8520` | `0.9946` | `0.8629` | `0.7735` | `0.6985` |
+| `iamaber/banglatok-embed-base` (dense) | 107M | 427 MB | `0.8253` | `0.9946` | `0.8330` | `0.7735` | `0.6484` |
+| `iamaber/banglatok-embed-base` + BM25 (`w=0.10`) | 107M | 427 MB | `0.8520` | `0.9946` | `0.8629` | `0.7735` | `0.6985` |
 
 The 3-pillar mean averages Banglish human, Bangla-script mean, and zero-shot `wands-en`. At `--bm25-weight 0.20`, `wands-en` reaches `0.7311` nDCG@10 (`+0.0549` over `BAAI/bge-m3`).
 
 ### Full 8-benchmark breakdown (nDCG@10)
 
-| Benchmark | Corpus docs | `e5-base` | `e5-large` | `bge-m3` | `bangla-embed-base` (dense) | `bangla-embed-base` (`w=0.10`) |
+| Benchmark | Corpus docs | `e5-base` | `e5-large` | `bge-m3` | `banglatok-embed-base` (dense) | `banglatok-embed-base` (`w=0.10`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `banglatlit-bn-test` | 2,500 | `0.4227` | `0.5881` | `0.6194` | `0.9921` | `0.9921` (gated) |
 | `dakshina-bn-test` | 4,995 | `0.6261` | `0.7336` | `0.7926` | `0.9971` | `0.9971` (gated) |
@@ -174,7 +177,7 @@ The 3-pillar mean averages Banglish human, Bangla-script mean, and zero-shot `wa
 |---|---:|---:|---:|---:|---:|
 | `BAAI/bge-m3` | 566.7M | 256.0M | 2,271 MB | 77.0 ms | Not measured |
 | `intfloat/multilingual-e5-large` | 559.9M | 256.0M | 2,240 MB | 75.0 ms | Not measured |
-| `iamaber/bangla-embed-base` | 106.8M | 21.3M | 427 MB | 32.9 ms | 6.5 to 8.0 ms |
+| `iamaber/banglatok-embed-base` | 106.8M | 21.3M | 427 MB | 32.9 ms | 6.5 to 8.0 ms |
 
 ## Script-gated hybrid search
 
@@ -196,7 +199,7 @@ flowchart LR
     S1 --> M["Stage 3: Three-way checkpoint soup<br/>0.35 base + 0.35 BN + 0.30 EN"]
     S2A --> M
     S2B --> M
-    M --> OUT["iamaber/bangla-embed-base<br/>107M, 768 dims, bn-bpe-28k"]
+    M --> OUT["iamaber/banglatok-embed-base<br/>107M, 768 dims, bn-bpe-28k"]
     OUT --> HYB["Optional script-gated BM25 fusion<br/>bm25_weight 0.10, pure NumPy"]
 ```
 
@@ -211,8 +214,8 @@ Three findings shaped the final `hc07-r2-soup-3way` checkpoint:
 Clone the repository and install dependencies with `uv`:
 
 ```bash
-git clone https://github.com/iamaber/bangla-embeddings.git
-cd bangla-embeddings
+git clone https://github.com/iamaber/banglatok-embed.git
+cd banglatok-embed
 uv sync --extra eval --extra dev
 ```
 
@@ -229,12 +232,12 @@ Run the frozen benchmark suite against the published Hugging Face model:
 ```bash
 # Pure dense evaluation
 uv run --extra eval python scripts/benchmark_suite.py --suite full \
-  --model iamaber/bangla-embed-base --pooling mean \
+  --model iamaber/banglatok-embed-base --pooling mean \
   --query-prefix "query: " --passage-prefix "passage: " --tag dense-check
 
 # Script-gated hybrid evaluation (dense + BM25 w=0.10)
 uv run --extra eval python scripts/benchmark_suite.py --suite full \
-  --model iamaber/bangla-embed-base --pooling mean \
+  --model iamaber/banglatok-embed-base --pooling mean \
   --query-prefix "query: " --passage-prefix "passage: " \
   --bm25-weight 0.10 --tag hybrid10-check
 ```
@@ -248,7 +251,7 @@ Read the guides for dataset preparation and remote training:
 ## Tokenizer and licensing
 
 - Code in this repository uses the [MIT License](LICENSE).
-- Published weights at [iamaber/bangla-embed-base](https://huggingface.co/iamaber/bangla-embed-base) use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) because the model bundles the `bn-bpe-28k` tokenizer (`CC-BY-SA-4.0`) and trains on share-alike datasets (`Dakshina`, `OpenSLR-53`, and `SWIM-IR`).
+- Published weights at [iamaber/banglatok-embed-base](https://huggingface.co/iamaber/banglatok-embed-base) use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) because the model bundles the `bn-bpe-28k` tokenizer (`CC-BY-SA-4.0`) and trains on share-alike datasets (`Dakshina`, `OpenSLR-53`, and `SWIM-IR`).
 - No non-commercial (`NC` or `NC-SA`) dataset is used for training or checkpoint selection. `SWIM-IR` carries a `CC-BY-SA-4.0` dataset license, while its upstream synthetic queries were generated by Google PaLM-2. Review commercial terms before deploying the weights in commercial products.
 - Pinned `bn-bpe-28k` SHA-256 digests verified by `scripts/verify_tokenizer.py`:
   - `bn-bpe-28k.json`: `d976c61f5a97256d97985e707648197e7af6824fa9a146f1ca4b83f70c4d6906`
@@ -256,16 +259,17 @@ Read the guides for dataset preparation and remote training:
 
 ## Related projects
 
-- [iamaber/bangla-embed-base on Hugging Face](https://huggingface.co/iamaber/bangla-embed-base) hosts the 107M SentenceTransformers weights and model card.
-- [iamaber/banglatok on GitHub](https://github.com/iamaber/banglatok) provides the `bn-bpe-28k` tokenizer used by this model.
+- [iamaber/banglatok-embed-base on Hugging Face](https://huggingface.co/iamaber/banglatok-embed-base) hosts the 107M SentenceTransformers weights and model card (source tracked in [docs/HF_MODEL_CARD.md](docs/HF_MODEL_CARD.md)).
+- [iamaber/banglatok on GitHub](https://github.com/iamaber/banglatok) provides the `bn-bpe-28k` (`v0.6.3`) tokenizer used by this model.
+- [iamaber/banglatok-playground on Hugging Face Spaces](https://huggingface.co/spaces/iamaber/banglatok-playground) provides an interactive playground for the `banglatok` tokenizer and retrieval model.
 
 ## Citation
 
 ```bibtex
-@misc{islam2026banglaembeddings,
-  title  = {bangla-embed-base: Compact Cross-Script Retrieval Embeddings for Bangla, Banglish, and English},
+@misc{islam2026banglatokembed,
+  title  = {banglatok-embed-base: Compact Cross-Script Retrieval Embeddings for Bangla, Banglish, and English},
   author = {Aber Islam},
   year   = {2026},
-  url    = {https://github.com/iamaber/bangla-embeddings}
+  url    = {https://github.com/iamaber/banglatok-embed}
 }
 ```
