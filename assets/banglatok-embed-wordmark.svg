@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="580" height="104" viewBox="0 0 580 104" role="img" aria-labelledby="title desc" shape-rendering="geometricPrecision" text-rendering="geometricPrecision">
+  <title id="title">banglatok-embed</title>
+  <desc id="desc">The Bengali letter ba beside the banglatok-embed wordmark.</desc>
+  <rect x="4" y="10" width="84" height="84" rx="16" fill="#f5f1e8" stroke="#17191e" stroke-width="3.5"/>
+  <text x="46" y="71" fill="#b3311d" font-family="'Noto Serif Bengali', 'Kohinoor Bangla', 'Bangla Sangam MN', 'Nirmala UI', serif" font-size="56" font-weight="700" text-anchor="middle">ব</text>
+  <line x1="112" y1="22" x2="564" y2="22" stroke="#17191e" stroke-width="4.5" stroke-linecap="round"/>
+  <text x="110" y="82" fill="#17191e" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="58" font-weight="700" letter-spacing="-2.2">banglatok<tspan fill="#0969da">-embed</tspan></text>
+</svg>

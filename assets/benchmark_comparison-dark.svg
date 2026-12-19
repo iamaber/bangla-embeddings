@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 445" role="img" aria-label="banglatok-embed-base Benchmark Comparison (nDCG@10)">
+  <defs>
+    <style>
+      .title { font: 700 19px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .subtitle { font: 400 12px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .axis { font: 500 11px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .cat { font: 600 13px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .val { font: 700 10.5px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .valHi { font: 700 11px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #56d364; }
+      .legend { font: 500 11.5px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .foot { font: 400 11px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .grid { stroke: #30363d; stroke-width: 1; }
+      .baseline { stroke: #6e7681; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <text x="20" y="28" class="title">banglatok-embed-base (107M) vs multilingual baselines (up to 567M)</text>
+  <text x="20" y="48" class="subtitle">Frozen 8-benchmark suite (nDCG@10, bf16, max_length=512). Baselines are dense-only; BM25 (w=0.10) shown for ours only.</text>
+
+  <g transform="translate(20, 66)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#484f58"/>
+    <text x="18" y="10" class="legend">e5-base (278M)</text>
+
+    <rect x="120" y="0" width="12" height="12" rx="3" fill="#6e7681"/>
+    <text x="138" y="10" class="legend">e5-large (559M)</text>
+
+    <rect x="246" y="0" width="12" height="12" rx="3" fill="#d29922"/>
+    <text x="264" y="10" class="legend">bge-m3 (567M)</text>
+
+    <rect x="366" y="0" width="12" height="12" rx="3" fill="#58a6ff"/>
+    <text x="384" y="10" class="legend">banglatok-embed-base (107M, dense)</text>
+
+    <rect x="618" y="0" width="12" height="12" rx="3" fill="#3fb950"/>
+    <text x="636" y="10" class="legend">banglatok-embed-base + BM25 (w=0.10)</text>
+  </g>
+
+  <g>
+    <line x1="56" y1="362" x2="896" y2="362" class="baseline"/>
+    <text x="46" y="366" text-anchor="end" class="axis">0.0</text>
+
+    <line x1="56" y1="312" x2="896" y2="312" class="grid"/>
+    <text x="46" y="316" text-anchor="end" class="axis">0.2</text>
+
+    <line x1="56" y1="262" x2="896" y2="262" class="grid"/>
+    <text x="46" y="266" text-anchor="end" class="axis">0.4</text>
+
+    <line x1="56" y1="212" x2="896" y2="212" class="grid"/>
+    <text x="46" y="216" text-anchor="end" class="axis">0.6</text>
+
+    <line x1="56" y1="162" x2="896" y2="162" class="grid"/>
+    <text x="46" y="166" text-anchor="end" class="axis">0.8</text>
+
+    <line x1="56" y1="112" x2="896" y2="112" class="grid"/>
+    <text x="46" y="116" text-anchor="end" class="axis">1.0</text>
+  </g>
+
+  <g transform="translate(82, 0)">
+    <rect x="0" y="304.2" width="28" height="57.8" rx="4" fill="#484f58"/>
+    <text x="14" y="298" text-anchor="middle" class="val">.231</text>
+
+    <rect x="32" y="279.9" width="28" height="82.1" rx="4" fill="#6e7681"/>
+    <text x="46" y="274" text-anchor="middle" class="val">.328</text>
+
+    <rect x="64" y="265.2" width="28" height="96.8" rx="4" fill="#d29922"/>
+    <text x="78" y="259" text-anchor="middle" class="val">.387</text>
+
+    <rect x="96" y="168.6" width="28" height="193.4" rx="4" fill="#58a6ff"/>
+    <text x="110" y="162" text-anchor="middle" class="val">.774</text>
+
+    <rect x="128" y="168.6" width="28" height="193.4" rx="4" fill="#3fb950"/>
+    <text x="142" y="162" text-anchor="middle" class="valHi">.774</text>
+
+    <text x="78" y="385" text-anchor="middle" class="cat">belebele-bn-latn</text>
+    <text x="78" y="401" text-anchor="middle" class="subtitle">Zero-shot romanized (2.0x bge-m3)</text>
+  </g>
+
+  <g transform="translate(290, 0)">
+    <rect x="0" y="163.1" width="28" height="198.9" rx="4" fill="#484f58"/>
+    <text x="14" y="157" text-anchor="middle" class="val">.796</text>
+
+    <rect x="32" y="152.3" width="28" height="209.7" rx="4" fill="#6e7681"/>
+    <text x="46" y="146" text-anchor="middle" class="val">.839</text>
+
+    <rect x="64" y="149.7" width="28" height="212.3" rx="4" fill="#d29922"/>
+    <text x="78" y="144" text-anchor="middle" class="val">.849</text>
+
+    <rect x="96" y="153.7" width="28" height="208.3" rx="4" fill="#58a6ff"/>
+    <text x="110" y="148" text-anchor="middle" class="val">.833</text>
+
+    <rect x="128" y="146.3" width="28" height="215.7" rx="4" fill="#3fb950"/>
+    <text x="142" y="140" text-anchor="middle" class="valHi">.863</text>
+
+    <text x="78" y="385" text-anchor="middle" class="cat">Bangla-script mean</text>
+    <text x="78" y="401" text-anchor="middle" class="subtitle">Belebele + IndicQA + MIRACL</text>
+  </g>
+
+  <g transform="translate(498, 0)">
+    <rect x="0" y="216.0" width="28" height="146.0" rx="4" fill="#484f58"/>
+    <text x="14" y="210" text-anchor="middle" class="val">.584</text>
+
+    <rect x="32" y="195.8" width="28" height="166.2" rx="4" fill="#6e7681"/>
+    <text x="46" y="190" text-anchor="middle" class="val">.665</text>
+
+    <rect x="64" y="192.9" width="28" height="169.1" rx="4" fill="#d29922"/>
+    <text x="78" y="187" text-anchor="middle" class="val">.676</text>
+
+    <rect x="96" y="199.9" width="28" height="162.1" rx="4" fill="#58a6ff"/>
+    <text x="110" y="194" text-anchor="middle" class="val">.648</text>
+
+    <rect x="128" y="187.4" width="28" height="174.6" rx="4" fill="#3fb950"/>
+    <text x="142" y="181" text-anchor="middle" class="valHi">.699</text>
+
+    <text x="78" y="385" text-anchor="middle" class="cat">wands-en (zero-shot)</text>
+    <text x="78" y="401" text-anchor="middle" class="subtitle">42,994 docs, zero leakage</text>
+  </g>
+
+  <g transform="translate(706, 0)">
+    <rect x="0" y="230.9" width="28" height="131.1" rx="4" fill="#484f58"/>
+    <text x="14" y="225" text-anchor="middle" class="val">.524</text>
+
+    <rect x="32" y="196.8" width="28" height="165.2" rx="4" fill="#6e7681"/>
+    <text x="46" y="191" text-anchor="middle" class="val">.661</text>
+
+    <rect x="64" y="185.5" width="28" height="176.5" rx="4" fill="#d29922"/>
+    <text x="78" y="180" text-anchor="middle" class="val">.706</text>
+
+    <rect x="96" y="113.3" width="28" height="248.7" rx="4" fill="#58a6ff"/>
+    <text x="110" y="107" text-anchor="middle" class="val">.995</text>
+
+    <rect x="128" y="113.3" width="28" height="248.7" rx="4" fill="#3fb950"/>
+    <text x="142" y="107" text-anchor="middle" class="valHi">.995</text>
+
+    <text x="78" y="385" text-anchor="middle" class="cat">Cross-script bitext</text>
+    <text x="78" y="401" text-anchor="middle" class="subtitle">In-domain (Dakshina + BanglaTLit)</text>
+  </g>
+
+  <text x="20" y="432" class="foot">Cross-script bitext test splits are held out, while Dakshina dev and BanglaTLit train are in training (baselines are zero-shot).</text>
+</svg>
