@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" role="img" aria-label="Bangla Embeddings Benchmark Comparison (nDCG@10)">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <linearGradient id="oursDense" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="oursHybrid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .axis { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .cat { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .val { font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .valHi { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6ee7b7; }
+      .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #c9d1d9; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .baseline { stroke: #30363d; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect width="920" height="440" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="918.5" height="438.5" rx="13.5" fill="none" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="title">bangla-embed-base (107M) vs Multilingual Baselines (up to 567M)</text>
+  <text x="32" y="58" class="subtitle">Frozen 8-benchmark retrieval suite (nDCG@10, bf16, max_length=512, WANDS strictly zero-shot held out)</text>
+
+  <!-- Legend -->
+  <g transform="translate(32, 76)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#484f58"/>
+    <text x="18" y="10" class="legend">e5-base (278M)</text>
+
+    <rect x="130" y="0" width="12" height="12" rx="3" fill="#6e7681"/>
+    <text x="148" y="10" class="legend">e5-large (559M)</text>
+
+    <rect x="266" y="0" width="12" height="12" rx="3" fill="#f59e0b"/>
+    <text x="284" y="10" class="legend">bge-m3 (567M)</text>
+
+    <rect x="400" y="0" width="12" height="12" rx="3" fill="url(#oursDense)"/>
+    <text x="418" y="10" class="legend">bangla-embed-base (107M, dense)</text>
+
+    <rect x="636" y="0" width="12" height="12" rx="3" fill="url(#oursHybrid)"/>
+    <text x="654" y="10" class="legend">bangla-embed-base + BM25 (107M, hybrid)</text>
+  </g>
+
+  <!-- Y-axis gridlines: y=370 (0.0) to y=120 (1.0), height=250px -->
+  <g>
+    <line x1="64" y1="370" x2="888" y2="370" class="baseline"/>
+    <text x="54" y="374" text-anchor="end" class="axis">0.0</text>
+
+    <line x1="64" y1="320" x2="888" y2="320" class="grid"/>
+    <text x="54" y="324" text-anchor="end" class="axis">0.2</text>
+
+    <line x1="64" y1="270" x2="888" y2="270" class="grid"/>
+    <text x="54" y="274" text-anchor="end" class="axis">0.4</text>
+
+    <line x1="64" y1="220" x2="888" y2="220" class="grid"/>
+    <text x="54" y="224" text-anchor="end" class="axis">0.6</text>
+
+    <line x1="64" y1="170" x2="888" y2="170" class="grid"/>
+    <text x="54" y="174" text-anchor="end" class="axis">0.8</text>
+
+    <line x1="64" y1="120" x2="888" y2="120" class="grid"/>
+    <text x="54" y="124" text-anchor="end" class="axis">1.0</text>
+  </g>
+
+  <!-- Group 1: Banglish Human Mean (0.5244, 0.6609, 0.7060, 0.9946, 0.9946) -->
+  <g transform="translate(88, 0)">
+    <rect x="0"   y="238.9" width="28" height="131.1" rx="4" fill="#484f58"/>
+    <text x="14"  y="233" text-anchor="middle" class="val">.524</text>
+
+    <rect x="32"  y="204.8" width="28" height="165.2" rx="4" fill="#6e7681"/>
+    <text x="46"  y="199" text-anchor="middle" class="val">.661</text>
+
+    <rect x="64"  y="193.5" width="28" height="176.5" rx="4" fill="#f59e0b"/>
+    <text x="78"  y="188" text-anchor="middle" class="val">.706</text>
+
+    <rect x="96"  y="121.4" width="28" height="248.6" rx="4" fill="url(#oursDense)"/>
+    <text x="110" y="115" text-anchor="middle" class="val">.995</text>
+
+    <rect x="128" y="121.4" width="28" height="248.6" rx="4" fill="url(#oursHybrid)"/>
+    <text x="142" y="115" text-anchor="middle" class="valHi">.995</text>
+
+    <text x="78" y="394" text-anchor="middle" class="cat">Banglish Human</text>
+    <text x="78" y="411" text-anchor="middle" class="subtitle">(Dakshina + BanglaTLit)</text>
+  </g>
+
+  <!-- Group 2: Romanized Belebele (0.2312, 0.3283, 0.3870, 0.7735, 0.7735) -->
+  <g transform="translate(294, 0)">
+    <rect x="0"   y="312.2" width="28" height="57.8" rx="4" fill="#484f58"/>
+    <text x="14"  y="306" text-anchor="middle" class="val">.231</text>
+
+    <rect x="32"  y="287.9" width="28" height="82.1" rx="4" fill="#6e7681"/>
+    <text x="46"  y="282" text-anchor="middle" class="val">.328</text>
+
+    <rect x="64"  y="273.3" width="28" height="96.7" rx="4" fill="#f59e0b"/>
+    <text x="78"  y="267" text-anchor="middle" class="val">.387</text>
+
+    <rect x="96"  y="176.6" width="28" height="193.4" rx="4" fill="url(#oursDense)"/>
+    <text x="110" y="170" text-anchor="middle" class="val">.774</text>
+
+    <rect x="128" y="176.6" width="28" height="193.4" rx="4" fill="url(#oursHybrid)"/>
+    <text x="142" y="170" text-anchor="middle" class="valHi">.774</text>
+
+    <text x="78" y="394" text-anchor="middle" class="cat">Belebele-bn-Latn</text>
+    <text x="78" y="411" text-anchor="middle" class="subtitle">(2.0x bge-m3, gated)</text>
+  </g>
+
+  <!-- Group 3: Native Bangla Mean (0.7956, 0.8388, 0.8490, 0.8330, 0.8629) -->
+  <g transform="translate(500, 0)">
+    <rect x="0"   y="171.1" width="28" height="198.9" rx="4" fill="#484f58"/>
+    <text x="14"  y="165" text-anchor="middle" class="val">.796</text>
+
+    <rect x="32"  y="160.3" width="28" height="209.7" rx="4" fill="#6e7681"/>
+    <text x="46"  y="154" text-anchor="middle" class="val">.839</text>
+
+    <rect x="64"  y="157.8" width="28" height="212.2" rx="4" fill="#f59e0b"/>
+    <text x="78"  y="152" text-anchor="middle" class="val">.849</text>
+
+    <rect x="96"  y="161.8" width="28" height="208.2" rx="4" fill="url(#oursDense)"/>
+    <text x="110" y="156" text-anchor="middle" class="val">.833</text>
+
+    <rect x="128" y="154.3" width="28" height="215.7" rx="4" fill="url(#oursHybrid)"/>
+    <text x="142" y="148" text-anchor="middle" class="valHi">.863</text>
+
+    <text x="78" y="394" text-anchor="middle" class="cat">Bangla-Script Mean</text>
+    <text x="78" y="411" text-anchor="middle" class="subtitle">(Belebele + IndicQA + MIRACL)</text>
+  </g>
+
+  <!-- Group 4: Clean WANDS EN (0.5838, 0.6649, 0.6762, 0.6484, 0.6985) -->
+  <g transform="translate(706, 0)">
+    <rect x="0"   y="224.1" width="28" height="145.9" rx="4" fill="#484f58"/>
+    <text x="14"  y="218" text-anchor="middle" class="val">.584</text>
+
+    <rect x="32"  y="203.8" width="28" height="166.2" rx="4" fill="#6e7681"/>
+    <text x="46"  y="198" text-anchor="middle" class="val">.665</text>
+
+    <rect x="64"  y="201.0" width="28" height="169.0" rx="4" fill="#f59e0b"/>
+    <text x="78"  y="195" text-anchor="middle" class="val">.676</text>
+
+    <rect x="96"  y="207.9" width="28" height="162.1" rx="4" fill="url(#oursDense)"/>
+    <text x="110" y="202" text-anchor="middle" class="val">.648</text>
+
+    <rect x="128" y="195.4" width="28" height="174.6" rx="4" fill="url(#oursHybrid)"/>
+    <text x="142" y="189" text-anchor="middle" class="valHi">.699</text>
+
+    <text x="78" y="394" text-anchor="middle" class="cat">WANDS-EN (Zero-Shot)</text>
+    <text x="78" y="411" text-anchor="middle" class="subtitle">(42,994 products, w=0.20: .731)</text>
+  </g>
+</svg>
