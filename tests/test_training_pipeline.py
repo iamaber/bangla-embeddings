@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME
+from scripts.verify_tokenizer import EXPECTED_SHA256, LEGACY_SOURCE_SHA256, MODEL_NAME
 
 
 def _student():
@@ -108,6 +108,34 @@ def test_tokenizer_export_pins_base_vocab_and_mask(tmp_path: Path) -> None:
         native.save_huggingface(str(clean))
     for name in ("tokenizer.json", "tokenizer_config.json"):
         assert (tmp_path / name).read_bytes() == (clean / name).read_bytes()
+
+
+def test_verify_pinned_student_tokenizer_accepts_current_and_legacy_source_hashes(
+    tmp_path: Path,
+) -> None:
+    import argparse
+
+    from scripts.train_teacher import verify_pinned_student_tokenizer
+
+    manifest = _export(tmp_path)
+    parser = argparse.ArgumentParser()
+    verified, _ = verify_pinned_student_tokenizer(tmp_path, parser)
+    assert verified["source_sha256"] == EXPECTED_SHA256
+
+    legacy_manifest = {**manifest, "source_sha256": dict(LEGACY_SOURCE_SHA256)}
+    (tmp_path / "tokenizer_manifest.json").write_text(
+        json.dumps(legacy_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    verified_legacy, _ = verify_pinned_student_tokenizer(tmp_path, parser)
+    assert verified_legacy["source_sha256"] == LEGACY_SOURCE_SHA256
+
+    tampered = {**manifest, "source_sha256": {"bn-bpe-28k.bntok": "0" * 64}}
+    (tmp_path / "tokenizer_manifest.json").write_text(
+        json.dumps(tampered, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(SystemExit) as exc:
+        verify_pinned_student_tokenizer(tmp_path, parser)
+    assert exc.value.code == 2
 
 
 def test_huggingface_tokenizer_execution_parity(tmp_path: Path) -> None:

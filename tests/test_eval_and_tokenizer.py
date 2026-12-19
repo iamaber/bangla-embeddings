@@ -14,12 +14,14 @@ import pytest
 from scripts import bench_latency, benchmark_suite
 from scripts.common import write_jsonl, write_manifest
 from scripts.eval_retrieval import (
+    DEFAULT_MODEL,
     EncoderStats,
     RetrievalDataset,
     chunked_top_k,
     evaluate_dataset,
     load_dataset,
     load_encoder,
+    resolve_model_selection,
 )
 from scripts.metrics import evaluate_rankings, mrr_at_k, ndcg_at_k, recall_at_k
 from scripts.verify_tokenizer import main as tokenizer_main
@@ -72,11 +74,24 @@ def test_skip_no_positives_but_count_missing_rankings() -> None:
 
 def test_pypi_tokenizer_artifacts_and_vocab() -> None:
     assert verify_tokenizer() == {
-        "bn-bpe-28k.json": "d976c61f5a97256d97985e707648197e7af6824fa9a146f1ca4b83f70c4d6906",
         "bn-bpe-28k.bntok": "508296ae9114772a24304f21f7b84e5399a5daf3eb75e0ca84865c357fd258dd",
     }
     with banglatok.Tokenizer.from_pretrained("bn-bpe-28k") as tokenizer:
         assert tokenizer.vocab_size == 27_760
+
+
+def test_default_model_and_resolve_model_selection(tmp_path: Path) -> None:
+    assert DEFAULT_MODEL == "iamaber/banglatok-embed-base"
+    assert resolve_model_selection(DEFAULT_MODEL) == (
+        "iamaber/banglatok-embed-base",
+        "iamaber/banglatok-embed-base",
+    )
+    local_dir = tmp_path / "local-checkpoint"
+    local_dir.mkdir()
+    assert resolve_model_selection(str(local_dir)) == (
+        str(local_dir.resolve()),
+        "local-checkpoint",
+    )
 
 
 def test_export_hf_prints_artifact_hashes(

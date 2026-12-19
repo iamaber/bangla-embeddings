@@ -1,15 +1,17 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "banglatok-embed"
-version = "0.1.0"
+version = "1.0.0"
 description = "Compact cross-script retrieval embeddings (banglatok-embed-base) and dataset pipelines for Bangla, Banglish, and English."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "banglatok>=0.6.1,<0.7",
+    "banglatok>=0.6.3,<0.7",
     "huggingface-hub>=0.25",
     "numpy>=1.26",
     "pyarrow>=17",

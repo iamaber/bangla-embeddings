@@ -199,7 +199,7 @@ uv run python scripts/verify_tokenizer.py
 uv run --extra eval --extra dev pytest -q tests
 ```
 
-Stage the evaluation sources as documented in [docs/DATASETS.md](docs/DATASETS.md), then evaluate against the published Hugging Face weights:
+Stage the evaluation sources under `data/sources/` (`scripts/fetch_*.py`), `data/prepared/wands_split/wands_eval/queries.jsonl` (`scripts/build_training_splits.py`), and `data/eval_synthetic/miracl-bn-dev-synthetic-banglish.jsonl` (`scripts/generate_banglish_views.py`; see [docs/DATASETS.md](docs/DATASETS.md) for dataset provenance and anti-leakage rules), then run the benchmark suite against the published Hugging Face weights:
 
 ```bash
 uv run --extra eval python scripts/benchmark_suite.py --suite full \

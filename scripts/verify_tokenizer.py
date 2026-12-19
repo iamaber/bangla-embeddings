@@ -17,8 +17,11 @@ from scripts.common import sha256_file  # noqa: E402
 MODEL_NAME = "bn-bpe-28k"
 VOCAB_SIZE = 27_760
 EXPECTED_SHA256 = {
-    "bn-bpe-28k.json": "d976c61f5a97256d97985e707648197e7af6824fa9a146f1ca4b83f70c4d6906",
     "bn-bpe-28k.bntok": "508296ae9114772a24304f21f7b84e5399a5daf3eb75e0ca84865c357fd258dd",
+}
+LEGACY_SOURCE_SHA256 = {
+    "bn-bpe-28k.json": "d976c61f5a97256d97985e707648197e7af6824fa9a146f1ca4b83f70c4d6906",
+    **EXPECTED_SHA256,
 }
 SAMPLES = {
     "Bangla": "  আমি বাংলায়\tগান গাই।  ",

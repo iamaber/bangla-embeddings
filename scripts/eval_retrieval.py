@@ -38,7 +38,7 @@ from banglatok_embed.hybrid import (  # noqa: E402
 from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
 from scripts.metrics import evaluate_rankings  # noqa: E402
 
-DEFAULT_MODEL = str(REPO_ROOT / "models" / "bangla-embed-28k-compact")
+DEFAULT_MODEL = "iamaber/banglatok-embed-base"
 DEFAULT_QUERY_PREFIX = "query: "
 DEFAULT_PASSAGE_PREFIX = "passage: "
 POOLING_CHOICES = ("mean", "cls")
@@ -47,10 +47,11 @@ Embedder = Callable[[list[str]], np.ndarray]
 
 
 def resolve_model_selection(model: str) -> tuple[str, str]:
-    if model != DEFAULT_MODEL:
-        return model, model
-    checkpoint = Path(model).resolve()
-    return str(checkpoint), checkpoint.name
+    candidate = Path(model).expanduser()
+    if candidate.is_dir():
+        resolved = candidate.resolve()
+        return str(resolved), resolved.name
+    return model, model
 
 
 @dataclass

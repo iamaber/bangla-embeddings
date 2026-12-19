@@ -313,7 +313,12 @@ def checkpoint_file_hashes(directory: Path) -> dict[str, str]:
 def verify_pinned_student_tokenizer(
     directory: Path, parser: argparse.ArgumentParser
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME, VOCAB_SIZE
+    from scripts.verify_tokenizer import (
+        EXPECTED_SHA256,
+        LEGACY_SOURCE_SHA256,
+        MODEL_NAME,
+        VOCAB_SIZE,
+    )
 
     for name in STUDENT_TOKENIZER_FILES:
         if not (directory / name).is_file():
@@ -332,7 +337,7 @@ def verify_pinned_student_tokenizer(
         or manifest.get("mask_token_id") != 27_760
     ):
         parser.error("tokenizer_manifest.json: incompatible pinned tokenizer metadata")
-    if manifest.get("source_sha256") != EXPECTED_SHA256:
+    if manifest.get("source_sha256") not in (EXPECTED_SHA256, LEGACY_SOURCE_SHA256):
         parser.error("tokenizer_manifest.json: source digests do not match pinned artifacts")
     expected_hashes = manifest.get("export_sha256")
     if not isinstance(expected_hashes, dict):

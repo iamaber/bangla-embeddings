@@ -35,20 +35,20 @@ wheels = [
 
 [[package]]
 name = "banglatok"
-version = "0.6.1"
+version = "0.6.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a1/05/6470f3ad515f8be808a069ab17315a2af785efc7c622f87434653e44f838/banglatok-0.6.1.tar.gz", hash = "sha256:1d5ba6ae621b43b200fdff31254a8d6f23afcbc2f3c24407aedf6ee467ba0bbe", size = 4657951, upload-time = "2026-12-06T04:05:17.301Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/6f/b394ade0c55515d4db08a3e079550033e64d097e44d213eb2f02696aa169/banglatok-0.6.3.tar.gz", hash = "sha256:bc5db29fc058062cdfc57c0a621cc1b14316200c53111acab0c1aacd4a7afbe6", size = 4688004, upload-time = "2026-12-19T09:45:59.357Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/9e/d30ad0072ba05c2bbea123893ce5d9aba0aaa76be060c4e7363b48a19c13/banglatok-0.6.1-cp310-abi3-macosx_14_0_arm64.whl", hash = "sha256:0028fd7032782c096ee3706615694c91942e71e928b6ff30380cbb26512f1690", size = 5675387, upload-time = "2026-12-06T04:05:07.567Z" },
-    { url = "https://files.pythonhosted.org/packages/62/d2/0c32d6401cfef44b48253cf8082adca93ca6f97a7b0a604d6a5bb594e62c/banglatok-0.6.1-cp310-abi3-macosx_14_0_x86_64.whl", hash = "sha256:df58712a42b837bc57a2afe22d6564eac5109e265c39560c0535e95689dedbea", size = 5744059, upload-time = "2026-12-06T04:05:09.724Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/bb/3909f82c0548c9b35937fda9d6403141385a6393d7b86e10dff94113c9bd/banglatok-0.6.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:899407d519d54f9816f57e96ef60f12142412193cdf2c8e2bb362c7b9c404671", size = 5731666, upload-time = "2026-12-06T04:05:11.742Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/31/56d297205da4bf6b813663c78abeee53e7d64449be030fe0e4e449e8b157/banglatok-0.6.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:aad4f58de83258fbb39e11e2f9eaf59f7eeb7f520c3e93d055a6da2f1becaa43", size = 5820715, upload-time = "2026-12-06T04:05:13.777Z" },
-    { url = "https://files.pythonhosted.org/packages/1f/c4/12f2b64134100b5dc1c575cc956ab5d623e09eeac8b672fd8b2560874c11/banglatok-0.6.1-cp310-abi3-win_amd64.whl", hash = "sha256:dc685cc88fd4ef8bdbdaf441a44a9cb88662740a0d8aa4653159f04b9d36030b", size = 5785471, upload-time = "2026-12-06T04:05:15.642Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/c7/e5628b195cf6d992b11f23f84decf6ec614e9eebc1f34710671ff2d47f35/banglatok-0.6.3-cp310-abi3-macosx_12_0_arm64.whl", hash = "sha256:705d37bf1e1f6f9149d5cb0e1103eedb9cd4e2e1860e1bdb696996a984754630", size = 3908223, upload-time = "2026-12-19T09:45:50.66Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/fe/bfbb0f58a1b03c1b3fd0a82015250d568da10302c9d81810578960e45394/banglatok-0.6.3-cp310-abi3-macosx_12_0_x86_64.whl", hash = "sha256:4b12ba0d8fc4d1bfb9aba2ff45fb777e278636a52fee44ac6b179e93c9ca4c9c", size = 3977183, upload-time = "2026-12-19T09:45:52.684Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/7b/a9e6bbb220d0dce5bc8a1f173cdb762a47c283bfcb9a63c26116eed4805c/banglatok-0.6.3-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:90b773d5bebe28ab81165b89155ed8793dfb8dc7530167fc7cf74445798c23c8", size = 3968549, upload-time = "2026-12-19T09:45:54.375Z" },
+    { url = "https://files.pythonhosted.org/packages/34/0d/50b897fced002af05e0a3555e5a031d042c250b9c39d64a599381d406c16/banglatok-0.6.3-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:622b8e53b6af618109aadcf5bf02249f699bf4ef4a8b61a47e2d5d3364803f62", size = 4057256, upload-time = "2026-12-19T09:45:56.017Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/88/eab1ed18d8190b377d259a3bc1d81b359b27f2d1aa43c3ac095d5ab39927/banglatok-0.6.3-cp310-abi3-win_amd64.whl", hash = "sha256:1083cf9dadebfaa2e70121532d16ede8ab112668c8a6ce31dfd231f944e82bad", size = 4018437, upload-time = "2026-12-19T09:45:57.656Z" },
 ]
 
 [[package]]
 name = "banglatok-embed"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "banglatok" },
@@ -73,7 +73,7 @@ eval = [
 
 [package.metadata]
 requires-dist = [
-    { name = "banglatok", specifier = ">=0.6.1,<0.7" },
+    { name = "banglatok", specifier = ">=0.6.3,<0.7" },
     { name = "huggingface-hub", specifier = ">=0.25" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyarrow", specifier = ">=17" },
