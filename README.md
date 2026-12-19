@@ -18,8 +18,11 @@ Retrieval models for Bangla, Banglish, English, and code-mixed text. The first t
 | `intfloat/multilingual-e5-large` | 559M / 2.24 GB | 0.6609 | 0.8388 | 0.9067 | 0.8498 | 0.7601 | 0.3283 | 0.6649 |
 | `BAAI/bge-m3` | 567M / 2.27 GB | 0.7060 | 0.8490 | 0.9156 | 0.8362 | 0.7951 | 0.3870 | 0.6762 |
 | `hc06-kd-a-soup7` (previous default) | 107M / 427 MB | 0.9945 | 0.8132 | 0.8620 | 0.8168 | 0.7606 | 0.7383 | 0.6240 |
-| **`hc07-r2-soup-3way` (default)** | **107M / 427 MB** | **0.9946** | **0.8330** | **0.8820** | **0.8391** | **0.7780** | **0.7735** | **0.6484** |
-| `hc07-r2-soup-bn50` (Bangla-peak) | 107M / 427 MB | 0.9950 | 0.8351 | 0.8843 | 0.8424 | 0.7785 | 0.7840 | 0.6357 |
+| **`hc07-r2-soup-3way` (default, pure dense)** | **107M / 427 MB** | **0.9946** | **0.8330** | **0.8820** | **0.8391** | **0.7780** | **0.7735** | **0.6484** |
+| `hc07-r2-soup-bn50` (Bangla-peak, pure dense) | 107M / 427 MB | 0.9950 | 0.8351 | 0.8843 | 0.8424 | 0.7785 | 0.7840 | 0.6357 |
+| **`hc07-r2-soup-3way` + BM25 (`w=0.10`, script-gated hybrid)** | **107M / 427 MB** | **0.9946** | **0.8629** | **0.9006** | **0.9010** | **0.7870** | **0.7735** | **0.6985** |
+
+*Hybrid retrieval (`--bm25-weight 0.10`) uses pure Python+NumPy linear max-normalized BM25 fusion (`src/bangla_embeddings/hybrid.py`) with automatic script gating (`w=0` on Latin-script Banglish queries searching Bengali passages) and is reported separately from pure-dense scores.*
 
 ## Tokenizer artifact
 
