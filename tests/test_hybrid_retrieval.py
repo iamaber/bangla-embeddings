@@ -3,14 +3,12 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
-from scripts import benchmark_suite, eval_retrieval
-from scripts.common import write_jsonl, write_manifest
-from scripts.eval_retrieval import EncoderStats, RetrievalDataset, evaluate_dataset
-from src.bangla_embeddings.hybrid import (
+from banglatok_embed.hybrid import (
     BM25Index,
     chunked_hybrid_top_k,
     corpus_has_bengali_script,
@@ -20,6 +18,9 @@ from src.bangla_embeddings.hybrid import (
     tokenize,
     validate_bm25_params,
 )
+from scripts import benchmark_suite, eval_retrieval
+from scripts.common import write_jsonl, write_manifest
+from scripts.eval_retrieval import EncoderStats, RetrievalDataset, evaluate_dataset
 
 
 def _encoder_stats() -> EncoderStats:
@@ -37,7 +38,6 @@ def _encoder_stats() -> EncoderStats:
 def test_tokenize_unicode_bengali_and_nfc() -> None:
     assert tokenize("বাংলাদেশের রাজধানী ঢাকা।") == ["বাংলাদেশের", "রাজধানী", "ঢাকা"]
     assert tokenize("Python 3.12 দিয়ে কোডিং!") == ["python", "3", "12", "দিয়ে", "কোডিং"]
-    # NFD decomposed ড়া (ড + ় + া) normalizes to match precomposed ড়া.
     assert tokenize("ড\u09bcা") == tokenize("ড়া")
     assert tokenize("") == []
     assert tokenize("।?! , -") == []
@@ -53,14 +53,11 @@ def test_script_detection_and_banglish_gating() -> None:
     assert not corpus_has_bengali_script(["wooden dining table", "led desk lamp"])
     assert not corpus_has_bengali_script([])
 
-    # Bengali corpus + Latin/Banglish query -> gated.
     assert is_cross_script_banglish("tumi kemon acho", corpus_has_bengali=True)
     assert is_cross_script_banglish("dhaka weather 2025", corpus_has_bengali=True)
     assert is_cross_script_banglish("", corpus_has_bengali=True)
-    # Bengali corpus + Bengali or code-mixed query -> NOT gated.
     assert not is_cross_script_banglish("তুমি কেমন আছো", corpus_has_bengali=True)
     assert not is_cross_script_banglish("Python কী?", corpus_has_bengali=True)
-    # English/Latin corpus -> NOT gated regardless of query script.
     assert not is_cross_script_banglish("wooden dining table", corpus_has_bengali=False)
     assert not is_cross_script_banglish("বাংলা", corpus_has_bengali=False)
 
@@ -81,8 +78,6 @@ def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
     assert index.idf("ঢাকা") > index.idf("বাংলাদেশের") > 0.0
     assert index.idf("nonexistent") == 0.0
 
-    # Verify exact closed-form Okapi BM25 for query with repeated term ("ঢাকা ঢাকা বাংলাদেশের").
-    # N=4, avgdl=4.0, dl=[4, 4, 4, 4] -> length norm factor = 1.0 for every doc.
     idf_dhaka = math.log1p((4 - 1 + 0.5) / (1 + 0.5))
     idf_bd = math.log1p((4 - 2 + 0.5) / (2 + 0.5))
     tf_dhaka_d0 = (2 * (k1 + 1)) / (2 + k1)
@@ -100,11 +95,9 @@ def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
     dense = index.score_query(query)
     np.testing.assert_allclose(dense, expected, rtol=1e-5, atol=1e-6)
 
-    # Reusable output buffer matches fresh allocation.
     buf = np.full(len(docs), 99.0, dtype=np.float32)
     np.testing.assert_allclose(index.score_query(query, out=buf), expected, rtol=1e-5, atol=1e-6)
 
-    # Sparse scoring matches dense scoring for both multi-term and single-term queries.
     for q in (query, "ঢাকা", "wooden table", "unknown term"):
         full_scores = index.score_query(q)
         nz_ids, nz_vals, max_val = index.score_query_sparse(q, buf=buf)
@@ -113,8 +106,6 @@ def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
         np.testing.assert_allclose(reconstructed, full_scores, rtol=1e-6, atol=1e-6)
         assert max_val == pytest.approx(float(full_scores.max()))
 
-    # Candidate scoring matches dense indexing for small (searchsorted) and large subsets,
-    # including unsorted and duplicate indices.
     for cand in (
         np.array([], dtype=np.intp),
         np.array([0], dtype=np.intp),
@@ -130,7 +121,6 @@ def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
     with pytest.raises(IndexError):
         index.score_candidates(query, np.array([-1], dtype=np.intp))
 
-    # k1=0 gives pure binary IDF weighting; b=0 removes length normalization penalty.
     len_docs = ["apple", "apple " + "filler " * 20]
     idx_b0 = BM25Index(len_docs, k1=1.5, b=0.0)
     idx_b1 = BM25Index(len_docs, k1=1.5, b=1.0)
@@ -157,14 +147,16 @@ def test_bm25_empty_corpora_and_parameter_validation() -> None:
     assert blank_idx.vocab_size == 0
     np.testing.assert_array_equal(blank_idx.score_query("hello"), np.zeros(3, dtype=np.float32))
 
-    for bad in (-0.1, float("nan"), float("inf"), float("-inf"), True):
+    invalid_nonneg: tuple[Any, ...] = (-0.1, float("nan"), float("inf"), float("-inf"), True)
+    for bad in invalid_nonneg:
         with pytest.raises(ValueError):
-            validate_bm25_params(weight=bad)  # type: ignore[arg-type]
+            validate_bm25_params(weight=bad)
         with pytest.raises(ValueError):
-            validate_bm25_params(k1=bad)  # type: ignore[arg-type]
-    for bad_b in (-0.01, 1.01, float("nan"), float("inf"), False):
+            validate_bm25_params(k1=bad)
+    invalid_b: tuple[Any, ...] = (-0.01, 1.01, float("nan"), float("inf"), False)
+    for bad_b in invalid_b:
         with pytest.raises(ValueError):
-            validate_bm25_params(b=bad_b)  # type: ignore[arg-type]
+            validate_bm25_params(b=bad_b)
 
 
 def test_fuse_scores_linear_max_normalized() -> None:
@@ -172,11 +164,9 @@ def test_fuse_scores_linear_max_normalized() -> None:
     bm25 = np.array([0.0, 2.0, 4.0], dtype=np.float32)
 
     fused = fuse_scores(dense, bm25, bm25_weight=0.5)
-    # Linear max-normalized formula: dense + 0.5 * (bm25 / 4.0)
     expected = np.array([0.8, 0.7 + 0.25, 0.6 + 0.5], dtype=np.float32)
     np.testing.assert_allclose(fused, expected, rtol=1e-6, atol=1e-6)
 
-    # Gated, zero weight, or zero max_bm25 all leave dense scores untouched.
     np.testing.assert_array_equal(fuse_scores(dense, bm25, bm25_weight=0.5, gated=True), dense)
     np.testing.assert_array_equal(fuse_scores(dense, bm25, bm25_weight=0.0), dense)
     np.testing.assert_array_equal(
@@ -203,24 +193,21 @@ def test_chunked_hybrid_top_k_matches_full_materialized_matrix() -> None:
         )
         for i in range(num_docs)
     ]
-    # Include an empty document to test zero-length handling.
     doc_texts[5] = ""
 
     query_texts = [
         "ঢাকা বাংলাদেশ",
         "বিজ্ঞান",
         "ঢাকা ঢাকা নদী",
-        "dhaka bangladesh 2025",  # cross-script Banglish (contains '2025' present in some docs)
-        "অজানাশব্দ",  # OOV Bengali query (max BM25 == 0)
-        "python বিজ্ঞান",  # code-mixed Bengali + English (NOT gated)
-        "",  # empty query
+        "dhaka bangladesh 2025",
+        "অজানাশব্দ",
+        "python বিজ্ঞান",
+        "",
     ]
     num_queries = len(query_texts)
 
-    # Quantize embeddings to create intentional exact ties and test deterministic tie-breaking.
     doc_vecs = np.round(rng.normal(size=(num_docs, 6)), 1).astype(np.float32)
     query_vecs = np.round(rng.normal(size=(num_queries, 6)), 1).astype(np.float32)
-    # Duplicate one document vector to force exact dense ties.
     doc_vecs[10] = doc_vecs[2]
 
     bm25 = BM25Index(doc_texts)
@@ -254,7 +241,6 @@ def test_chunked_hybrid_top_k_matches_full_materialized_matrix() -> None:
                         )
                         np.testing.assert_array_equal(actual, expected_order[:, : min(k, num_docs)])
 
-    # Empty corpus edge case.
     empty_bm25 = BM25Index([])
     assert chunked_hybrid_top_k(
         query_vecs, doc_vecs[:0], query_texts, empty_bm25, bm25_weight=0.3
@@ -303,8 +289,6 @@ def test_zero_weight_skips_bm25_and_matches_pure_dense(
 def test_linear_fusion_lifts_native_and_english_while_gating_banglish(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1) Native Bengali query on Bengali corpus: distractor has slightly higher dense cosine
-    #    (0.85 vs 0.75), but gold has exact lexical overlap -> BM25 weight 0.3 lifts gold to #1.
     bn_dataset = RetrievalDataset(
         documents={
             "gold": "পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু",
@@ -351,7 +335,6 @@ def test_linear_fusion_lifts_native_and_english_while_gating_banglish(
         assert hybrid["mrr@10"] == 1.0
         assert hybrid["bm25_gated_queries"] == 0
 
-    # 2) English query on English corpus (WANDS-like): corpus has no Bengali -> NOT gated, lifted.
     en_dataset = RetrievalDataset(
         documents={
             "gold": "walnut mid century coffee table 42 inch",
@@ -376,9 +359,6 @@ def test_linear_fusion_lifts_native_and_english_while_gating_banglish(
     assert en_hybrid["ndcg@10"] == 1.0
     assert en_hybrid["bm25_gated_queries"] == 0
 
-    # 3) Banglish query on Bengali corpus where distractor contains a stray Latin token ("2025"):
-    #    - With script gate ON: query is gated, dense #1 is preserved, and BM25Index is skipped.
-    #    - With script gate OFF: stray Latin token boosts distractor over gold!
     banglish_dataset = RetrievalDataset(
         documents={
             "gold": "ঢাকার আবহাওয়া খুব সুন্দর",
@@ -429,7 +409,6 @@ def test_linear_fusion_lifts_native_and_english_while_gating_banglish(
     assert ungated_report["bm25_gated_queries"] == 0
     assert len(built) == 1
 
-    # 4) Mixed Bengali + Banglish queries on the same Bengali corpus.
     mixed_dataset = RetrievalDataset(
         documents={
             "gold_bn": "পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু",
@@ -490,11 +469,9 @@ def test_single_query_latency_includes_bm25_scoring(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(BM25Index, "score_query_sparse", counting_sparse)
     monkeypatch.setattr(BM25Index, "score_candidates", counting_cand)
 
-    # Full mode: 3 batch queries + 1 warmup + 3 timed single-query passes = 7 BM25 calls.
     evaluate_dataset(dataset, embed, candidate_mode="full", bm25_weight=0.25)
     assert sparse_calls == 3 + 1 + 3
 
-    # Judged mode: 3 batch queries + 1 warmup + 3 timed single-query passes = 7 BM25 calls.
     evaluate_dataset(dataset, embed, candidate_mode="judged", bm25_weight=0.25)
     assert cand_calls == 3 + 1 + 3
 
@@ -570,7 +547,6 @@ def test_eval_retrieval_cli_hybrid_flags_and_validation(
     assert report["bm25_gated_queries"] == 0
     assert "BM25" in capsys.readouterr().out
 
-    # With --no-bm25-script-gate, filename suffix and provenance reflect gate=False.
     eval_retrieval.main(
         [
             "--source",
@@ -592,7 +568,6 @@ def test_eval_retrieval_cli_hybrid_flags_and_validation(
     assert nogate_report["bm25_script_gate"] is False
     assert "off" in capsys.readouterr().out
 
-    # Default pure-dense run keeps the original filename without any BM25 suffix.
     eval_retrieval.main(
         [
             "--source",
@@ -612,7 +587,6 @@ def test_eval_retrieval_cli_hybrid_flags_and_validation(
     assert dense_report["bm25_gated_queries"] == 0
     assert "BM25" not in capsys.readouterr().out
 
-    # Invalid CLI arguments are rejected with SystemExit(2).
     for bad_args in (
         ["--source", "mini", "--bm25-weight", "-0.1"],
         ["--source", "mini", "--bm25-weight", "nan"],
@@ -696,7 +670,6 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
         str(tmp_path),
     ]
 
-    # 1) Pure dense (w=0.0): zero BM25 indexes built.
     benchmark_suite.main([*common, "--tag", "dense"])
     assert bm25_builds == []
     dense_path = tmp_path / "dense.json"
@@ -708,10 +681,6 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
     assert dense["bm25_weight"] == 0.0
     assert dense["bm25_gated_queries"] == 0
 
-    # 2) Script-gated hybrid (w=0.5):
-    #    - Banglish benchmarks (banglatlit, dakshina, belebele-bn-latn) are gated -> stay 1.0.
-    #    - Native Bangla (belebele-bn, indicqa-bn-eval) and WANDS-EN are lifted -> 1.0.
-    #    - Only 3 BM25 builds: belebele-bn (cached), indicqa-bn-eval, wands-en.
     benchmark_suite.main(
         [*common, "--bm25-weight", "0.5", "--bm25-k1", "1.4", "--bm25-b", "0.7", "--tag", "hybrid"]
     )
@@ -735,10 +704,6 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
         "bm25_gated_queries": 3,
     }
 
-    # 3) Ungated hybrid (--no-bm25-script-gate):
-    #    - Shared belebele-bn corpus STILL builds BM25Index only once across belebele-bn + latn
-    #      (5 unique corpora across 6 fast specs: banglatlit, dakshina, belebele, indicqa, wands).
-    #    - Stray Latin token "2025" degrades Banglish benchmarks, confirming script gating value.
     bm25_builds.clear()
     benchmark_suite.main(
         [*common, "--bm25-weight", "0.5", "--no-bm25-script-gate", "--tag", "hybrid-nogate"]
@@ -750,7 +715,6 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
     assert nogate["summary"]["banglish_human_mean_ndcg10"] == pytest.approx(rank2)
     assert nogate["benchmarks"]["belebele-bn-latn"]["ndcg@10"] == pytest.approx(rank2)
 
-    # 4) Compare markdown renders hybrid provenance cleanly.
     capsys.readouterr()
     benchmark_suite.main(["--compare", str(dense_path), str(hybrid_path)])
     table = capsys.readouterr().out
@@ -758,13 +722,11 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
     assert "0.5000" in table
     assert "bm25_gated_queries" in table
 
-    # Invalid CLI values fail cleanly.
     for bad in ("-0.5", "nan", "inf"):
         with pytest.raises(SystemExit) as exc:
             benchmark_suite.main([*common, "--bm25-weight", bad])
         assert exc.value.code == 2
 
-    # Default tag distinguishes hybrid from pure dense when --tag is omitted.
     benchmark_suite.main([*common, "--bm25-weight", "0.25"])
     assert (tmp_path / "toy-model__fast__bm25w0.25.json").is_file()
 

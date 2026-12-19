@@ -19,13 +19,13 @@ from scripts.verify_tokenizer import EXPECTED_SHA256, MODEL_NAME
 
 
 def _student():
-    from src.bangla_embeddings.student import STUDENT_PRESETS
+    from banglatok_embed.student import STUDENT_PRESETS
 
     return STUDENT_PRESETS
 
 
 def _export(path: Path, *, mask: bool = True) -> dict[str, Any]:
-    from src.bangla_embeddings.student import export_student_hf_tokenizer
+    from banglatok_embed.student import export_student_hf_tokenizer
 
     return export_student_hf_tokenizer(path, add_mask_token=mask)
 
@@ -135,7 +135,7 @@ def test_huggingface_tokenizer_execution_parity(tmp_path: Path) -> None:
 
 def test_info_nce_loss_logits_validation_and_gradients() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.losses import info_nce_loss
+    from banglatok_embed.losses import info_nce_loss
 
     q = torch.tensor([[1.0, 0.0], [0.0, 1.0]], requires_grad=True)
     p = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
@@ -166,7 +166,7 @@ def test_info_nce_loss_logits_validation_and_gradients() -> None:
 
 def test_distillation_and_retention_losses_detach_targets() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.losses import distillation_loss, english_retention_loss
+    from banglatok_embed.losses import distillation_loss, english_retention_loss
 
     unit = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
     assert distillation_loss(unit, unit).item() == pytest.approx(0)
@@ -188,7 +188,7 @@ def test_distillation_and_retention_losses_detach_targets() -> None:
 
 def test_relational_distillation_matches_cosine_geometry_across_widths() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.losses import relational_distillation_loss
+    from banglatok_embed.losses import relational_distillation_loss
 
     teacher = torch.tensor([[3.0, 0, 0], [0, 5.0, 0]], requires_grad=True)
     rotated = torch.tensor([[0.0, 7.0], [-4.0, 0.0]])
@@ -212,7 +212,7 @@ def test_relational_distillation_matches_cosine_geometry_across_widths() -> None
 
 def test_margin_mse_matches_gaps_not_absolute_scores() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.losses import margin_mse_loss
+    from banglatok_embed.losses import margin_mse_loss
 
     pos = torch.tensor([0.5, 0.0], requires_grad=True)
     neg = torch.tensor([0.0, 0.5], requires_grad=True)
@@ -305,7 +305,7 @@ def test_pca_procrustes_projection_recovers_rotated_student_and_keeps_teacher_ge
 
 def test_masked_pooling_handles_padding_nonfinite_and_empty_rows() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.student import mean_pool_and_normalize
+    from banglatok_embed.student import mean_pool_and_normalize
 
     states = torch.tensor(
         [
@@ -324,7 +324,7 @@ def test_masked_pooling_handles_padding_nonfinite_and_empty_rows() -> None:
 def test_tiny_student_cpu_optimizer_step(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    from src.bangla_embeddings.student import (
+    from banglatok_embed.student import (
         build_student_encoder,
         export_student_hf_tokenizer,
         mean_pool_and_normalize,
@@ -656,10 +656,10 @@ def test_cpu_training_stages(
 ) -> None:
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
+    from banglatok_embed.student import export_student_hf_tokenizer
     from scripts import distill_student, train_teacher
     from scripts.train_student_contrastive import main as student_main
     from scripts.train_teacher import main as teacher_main
-    from src.bangla_embeddings.student import export_student_hf_tokenizer
 
     use_cuda = os.environ.get("BANGLA_TRAIN_TEST_CUDA") == "1"
     device, precision = ("cuda", "bf16") if use_cuda else ("cpu", "fp32")
@@ -1032,8 +1032,8 @@ def test_distill_resume_verifies_and_preserves_checkpoint_artifacts(
 ) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
+    from banglatok_embed.student import STUDENT_PRESETS, StudentConfig, build_student_encoder
     from scripts import distill_student
-    from src.bangla_embeddings.student import STUDENT_PRESETS, StudentConfig, build_student_encoder
 
     monkeypatch.setitem(STUDENT_PRESETS, "tiny", StudentConfig(1, 16, 4))
     parent = tmp_path / "parent"
@@ -1124,8 +1124,8 @@ def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
 
+    from banglatok_embed.student import build_student_encoder, init_student_from_pretrained
     from scripts import distill_student
-    from src.bangla_embeddings.student import build_student_encoder, init_student_from_pretrained
 
     src_dir = tmp_path / "xlmr-src"
     src_dir.mkdir()
@@ -1167,7 +1167,7 @@ def test_vocab_transplant_and_distill_init_from(tmp_path: Path) -> None:
     src_model.save_pretrained(src_dir)
 
     student = build_student_encoder("tiny")
-    from src.bangla_embeddings.student import export_student_hf_tokenizer
+    from banglatok_embed.student import export_student_hf_tokenizer
 
     tok_dir = tmp_path / "student-tok"
     export_student_hf_tokenizer(tok_dir, add_mask_token=True)

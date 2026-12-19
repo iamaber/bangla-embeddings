@@ -9,7 +9,6 @@ from math import log2
 def _ranked_grades(ranking: Sequence[str], qrels: Mapping[str, int], k: int) -> Iterator[int]:
     seen: set[str] = set()
     for doc_id in islice(ranking, k):
-        # A repeated document occupies a rank but cannot earn credit twice.
         yield 0 if doc_id in seen else qrels.get(doc_id, 0)
         seen.add(doc_id)
 

@@ -20,12 +20,11 @@ if TYPE_CHECKING:
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _path in (REPO_ROOT, REPO_ROOT / "src"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
-from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
-from scripts.metrics import evaluate_rankings  # noqa: E402
-from src.bangla_embeddings.hybrid import (  # noqa: E402
+from banglatok_embed.hybrid import (  # noqa: E402
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     BM25Index,
@@ -36,6 +35,8 @@ from src.bangla_embeddings.hybrid import (  # noqa: E402
     top_indices,
     validate_bm25_params,
 )
+from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
+from scripts.metrics import evaluate_rankings  # noqa: E402
 
 DEFAULT_MODEL = str(REPO_ROOT / "models" / "bangla-embed-28k-compact")
 DEFAULT_QUERY_PREFIX = "query: "

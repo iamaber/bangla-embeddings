@@ -35,7 +35,7 @@ from scripts.common import (  # noqa: E402
 )
 
 REPO_ID = "nthakur/swim-ir-monolingual"
-REVISION = "834c20f0ceef6a68e029fb4447d17d20bb0288c3"  # HF card: license cc-by-sa-4.0
+REVISION = "834c20f0ceef6a68e029fb4447d17d20bb0288c3"
 BN_PATH = "bn/train-00000-of-00001.parquet"
 CARD_URL = f"https://huggingface.co/datasets/{REPO_ID}/blob/{REVISION}/README.md"
 LICENSE = "CC-BY-SA-4.0"

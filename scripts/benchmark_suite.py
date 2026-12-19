@@ -13,9 +13,15 @@ from statistics import fmean
 from typing import Any, Literal
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _path in (REPO_ROOT, REPO_ROOT / "src"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+from banglatok_embed.hybrid import (  # noqa: E402
+    BM25Index,
+    corpus_has_bengali_script,
+    is_cross_script_banglish,
+)
 from scripts.common import write_manifest  # noqa: E402
 from scripts.eval_retrieval import (  # noqa: E402
     DEFAULT_MODEL,
@@ -29,11 +35,6 @@ from scripts.eval_retrieval import (  # noqa: E402
     load_dataset,
     load_encoder,
     resolve_model_selection,
-)
-from src.bangla_embeddings.hybrid import (  # noqa: E402
-    BM25Index,
-    corpus_has_bengali_script,
-    is_cross_script_banglish,
 )
 
 OUTPUT_DIR = REPO_ROOT / "outputs" / "benchmarks"

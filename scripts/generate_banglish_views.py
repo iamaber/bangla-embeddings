@@ -148,13 +148,9 @@ def _render_word(word: str, style: str, seed: int) -> str:
                 vowel = _SIGNS[word[index]]
                 index += 1
             else:
-                # Inherent vowels are medial; final consonants are unvoiced.
-                vowel = (
-                    "o"
-                    if any("\u0980" <= char <= "\u09ff" for char in word[index:])
-                    or (len(word) == 1 and nucleus == 0)
-                    else ""
-                )
+                has_following_bengali = any("\u0980" <= char <= "\u09ff" for char in word[index:])
+                is_single_consonant = len(word) == 1 and nucleus == 0
+                vowel = "o" if has_following_bengali or is_single_consonant else ""
             if style == "short_vowel_drop" and vowel == "o" and nucleus > 0:
                 vowel = ""
             if style == "colloquial_bd" and vowel == "o" and nucleus > 0:

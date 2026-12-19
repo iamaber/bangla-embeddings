@@ -29,9 +29,9 @@ from scripts.check_leakage import build_eval_index, canonicalize  # noqa: E402
 from scripts.common import DATA_SOURCES, sha256_file, write_jsonl, write_manifest  # noqa: E402
 
 RERANKER = "BAAI/bge-reranker-v2-m3"
-RERANKER_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"  # HF card: Apache-2.0
+RERANKER_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 MINER = "BAAI/bge-m3"
-MINER_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"  # HF card: MIT
+MINER_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 DEFAULT_SOURCES = ("miracl-bn-train", "mrtydi-bn-train")
 CORPUS_MIN_CHARS, CORPUS_MAX_CHARS = 40, 1800
 
@@ -227,10 +227,9 @@ def main(argv: list[str] | None = None) -> None:
     ][: args.max_rows]
     log(f"{len(rows)} rows; scoring {len(selected)} ({sorted(sources)}, langs {sorted(langs)})")
 
-    # Every positive of any row sharing a query is off-limits as that query's negative.
-    forbidden: dict[str, set[str]] = defaultdict(set)
+    known_positives_by_query: dict[str, set[str]] = defaultdict(set)
     for row in rows:
-        forbidden[canonicalize(row["query"])].add(canonicalize(row["positive"]))
+        known_positives_by_query[canonicalize(row["query"])].add(canonicalize(row["positive"]))
     candidates: dict[int, list[str]] = {
         i: list(dict.fromkeys(n for n in rows[i]["negatives"] if n != rows[i]["positive"]))
         for i in selected
@@ -242,7 +241,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.mine_k:
         pool, corpus, pool_stats = load_mining_pool(args.sources_dir)
         for query, texts in _relevant_texts_by_query(args.sources_dir, corpus).items():
-            forbidden[query] |= texts
+            known_positives_by_query[query] |= texts
         del corpus
         miner, miner_tok, miner_info = load_hf(
             args.miner, args.miner_revision, device=device, dtype=dtype
@@ -281,7 +280,7 @@ def main(argv: list[str] | None = None) -> None:
 
     excluded_known_positives = 0
     for i in selected:
-        blocked = forbidden[canonicalize(rows[i]["query"])]
+        blocked = known_positives_by_query[canonicalize(rows[i]["query"])]
         kept = [text for text in candidates[i] if canonicalize(text) not in blocked]
         excluded_known_positives += len(candidates[i]) - len(kept)
         candidates[i] = kept

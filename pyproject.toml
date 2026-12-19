@@ -1,9 +1,11 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
-# Internal package distribution name stays `bangla-embeddings` (import `bangla_embeddings`)
-# inside the public `iamaber/banglatok-embed` repository so existing scripts and imports keep working.
-name = "bangla-embeddings"
+name = "banglatok-embed"
 version = "0.1.0"
-description = "Retrieval models (banglatok-embed-base) and dataset pipelines for Bangla, Banglish, English, and code-mixed text."
+description = "Compact cross-script retrieval embeddings (banglatok-embed-base) and dataset pipelines for Bangla, Banglish, and English."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -34,13 +36,17 @@ dev = [
     "ruff>=0.6",
 ]
 
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "src"]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+src = ["src", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

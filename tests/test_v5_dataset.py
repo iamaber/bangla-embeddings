@@ -43,7 +43,6 @@ def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path
             {"id": "p-lamp", "text": lamp},
             {"id": "p-shade", "text": shade},
             {"id": "p-mug", "text": mug},
-            # Same canonical text as the WANDS doc (case and punctuation differ).
             {"id": "p-wands", "text": wands_doc.upper() + "!"},
         ],
     )

@@ -2,18 +2,17 @@
 
 This project trains and evaluates retrieval models only on datasets with commercially permissive licenses. Every training, distillation, and evaluation dataset in the main pipeline must carry a permissive or share-alike open license: `Apache-2.0`, `MIT`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `ODC-By-1.0`, or `CC0-1.0`. Training and model-selection evaluation exclude non-commercial `NC` and `NC-SA` datasets.
 
-Raw downloads, staged JSONL files, annotation sheets, and audit reports live under `data/`, which is gitignored and never committed. Every staged source under `data/sources/` must have a `manifest.json` that `scripts/verify_sources.py` and `data/verify_sources.py` verify.
+Raw downloads, staged JSONL files, and audit reports live under `data/`, which is gitignored and never committed. Every staged source under `data/sources/` must have a `manifest.json` verified by `scripts/verify_sources.py`.
 
-## 1. Three-tier evaluation suite
+## 1. Evaluation suite
 
 No pipeline stage uses evaluation splits for MLM warm-start, teacher-to-student distillation, or contrastive training.
 
-| Tier | Dataset and source | Scale and license | Role |
+| Track | Dataset and source | Scale and license | Role |
 |---|---|---|---|
-| **Tier 1, hero benchmark: natural Banglish-to-Bangla IR** | Human-retyped `MIRACL bn dev` and `Mr. TyDi bn test` over their Bengali Wikipedia corpora | `411` MIRACL `dev` + `111` Mr. TyDi `test` = `522` queries; `297,265` / `304,059` passages (`Apache-2.0`) | Primary benchmark for real Banglish queries that retrieve Bengali passages, with independent human qrels. `Mr. TyDi bn test` is included because the `MIRACL test-a` qrels are withheld upstream on EvalAI. See [RETYPE_GUIDELINES.md](RETYPE_GUIDELINES.md). |
-| **Tier 1b: synthetic control track** | Automated romanization of `MIRACL bn dev` queries | `411` queries (`Apache-2.0`) | Diagnostic column only. It stays separate from Tier 1 and measures the gap between synthetic and natural Banglish. |
-| **Tier 2: human cross-script bitext retrieval** | `Dakshina` `bn.romanized.rejoined.test` (`google-research-datasets/dakshina`) and the official BanglaTLit `test.csv` (`farhanishmam/BanglaTLit`) | `4,995` formal Wikipedia pairs (`CC-BY-SA-4.0`) + `2,500` natural social-media pairs (`MIT` repo; broken rows filtered out) | Measures cross-script alignment on formal encyclopedia text and on informal social-media spelling. |
-| **Tier 3: native Bangla and English retention** | Native `MIRACL bn` `dev`, `Mr. TyDi bn test` (`castorini/mr-tydi`), `Belebele bn` (`facebook/belebele`: `ben_Beng`, and `ben_Latn` queries against `ben_Beng` passages), `IndicQA bn` (`ai4bharat/IndicQA`), and strictly zero-shot held-out `wands-en` (`wayfair/WANDS`, `42,994` docs / `480` queries) | `Apache-2.0`, `CC-BY-SA-4.0`, `CC-BY-4.0`, `MIT` | Detects catastrophic forgetting in native Bengali and English retrieval. `Belebele ben_Latn` is human transliteration assisted by IndicXlit, not organic Banglish. All `wands-en` docs and queries are excluded from training. |
+| **Romanized Bengali retrieval** | `Belebele bn` (`facebook/belebele`, `ben_Latn` queries against `ben_Beng` passages) and automated romanization of `MIRACL bn dev` queries (`miracl-bn-dev-synthetic-banglish`) | `488` Belebele passages (`CC-BY-SA-4.0`) + `411` synthetic MIRACL queries over `297,265` passages (`Apache-2.0`) | Cross-script retrieval with held-out passages. `Belebele ben_Latn` is human transliteration assisted by IndicXlit, not organic Banglish; `miracl-bn-dev-synthetic-banglish` is a diagnostic synthetic track. |
+| **Cross-script bitext (in-domain)** | `Dakshina` `bn.romanized.rejoined.test` (`google-research-datasets/dakshina`) and the official BanglaTLit `test.csv` (`farhanishmam/BanglaTLit`) | `4,995` formal Wikipedia pairs (`CC-BY-SA-4.0`) + `2,500` natural social-media pairs (`MIT` repo; broken rows filtered out) | Measures cross-script alignment on formal encyclopedia text and informal social-media spelling. Dakshina `dev` and BanglaTLit `train` are in training while `test` splits stay held out; off-the-shelf baselines are zero-shot on these datasets. |
+| **Native Bangla and English retrieval** | Native `MIRACL bn` `dev`, `Mr. TyDi bn test` (`castorini/mr-tydi`), `Belebele bn` (`ben_Beng`), `IndicQA bn` (`ai4bharat/IndicQA`, `250` passages), and strictly zero-shot held-out `wands-en` (`wayfair/WANDS`, `42,994` docs / `480` queries) | `Apache-2.0`, `CC-BY-SA-4.0`, `CC-BY-4.0`, `MIT` | Measures native Bengali and English retrieval quality and guards against catastrophic forgetting. All `wands-en` docs and queries are excluded from training. |
 
 ## 2. Supervised training, reranker KD, and cross-script alignment
 

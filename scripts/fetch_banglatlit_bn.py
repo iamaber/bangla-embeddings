@@ -54,7 +54,7 @@ def github_url(repo: str, revision: str, filename: str) -> str:
 def download_github(repo: str, revision: str, filename: str, destination: Path) -> None:
     """Stream one pinned GitHub file to a local path."""
     request = urllib.request.Request(
-        github_url(repo, revision, filename), headers={"User-Agent": "bangla-embeddings/0.1"}
+        github_url(repo, revision, filename), headers={"User-Agent": "banglatok-embed/0.1"}
     )
     with urllib.request.urlopen(request, timeout=120) as response, destination.open("wb") as out:
         shutil.copyfileobj(response, out)

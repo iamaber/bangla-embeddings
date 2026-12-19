@@ -19,9 +19,9 @@ def test_extract_passages_uses_utf8_byte_offsets() -> None:
 
 def test_build_row_picks_majority_positive_and_nearest_clean_negatives() -> None:
     passages = [_passage(i) for i in range(12)]
-    passages[3] = "ছোট"  # too short to be a negative
-    passages[6] = passages[4]  # duplicate of another negative
-    passages[7] = "leak " + passages[7]  # denied by the eval index
+    passages[3] = "ছোট"
+    passages[6] = passages[4]
+    passages[7] = "leak " + passages[7]
     item = {
         "id": "abc",
         "query": "ঢাকা কোথায়?",
@@ -38,7 +38,6 @@ def test_build_row_picks_majority_positive_and_nearest_clean_negatives() -> None
 
     assert row is not None
     assert row["positive"] == f"ঢাকা | {passages[5]}"
-    # Distance order from 5: 4, 6(dup), 3(short), 7(denied), 8, 1, 9, 0, 10, 11; 2 is annotated.
     expected = [4, 8, 1, 9, 0, 10, 11]
     assert row["negatives"] == [f"ঢাকা | {passages[j]}" for j in expected]
     assert (row["lang"], row["source"], row["id"]) == (
@@ -63,6 +62,6 @@ def test_build_row_drops_unanswered_and_denied_positive() -> None:
     row, stats = tydi.build_row(item, lambda _text: None)
     assert row is None and stats["no_passage_answer"] == 1
 
-    item["passage_annotations"] = [1, 0]  # tie -> lowest index
+    item["passage_annotations"] = [1, 0]
     row, stats = tydi.build_row(item, lambda text: "src:kind" if _passage(0) in text else None)
     assert row is None and stats["deny_positive:src:kind"] == 1

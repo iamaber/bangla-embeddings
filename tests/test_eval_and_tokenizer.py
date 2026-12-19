@@ -98,7 +98,7 @@ def test_vocab_transplant_preserves_pinned_token_boundaries(tmp_path: Path) -> N
     from tokenizers.models import Unigram
     from tokenizers.pre_tokenizers import Metaspace, Sequence, WhitespaceSplit
 
-    from src.bangla_embeddings.student import (
+    from banglatok_embed.student import (
         export_student_hf_tokenizer,
         init_student_from_pretrained,
     )
@@ -298,7 +298,7 @@ def test_pooling_on_local_student_checkpoint(
 ) -> None:
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    from src.bangla_embeddings.student import export_student_hf_tokenizer
+    from banglatok_embed.student import export_student_hf_tokenizer
 
     export_student_hf_tokenizer(tmp_path)
     model = transformers.RobertaModel(

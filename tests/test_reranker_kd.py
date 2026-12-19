@@ -28,7 +28,6 @@ VECTORS = {
 
 
 def _rows(neg_scores: list[float]) -> list[dict]:
-    # Student cosine margins for q0: pos-n0 = 0.2, pos-n1 = 0.8.
     return [
         {
             "query": "q0",
@@ -66,9 +65,7 @@ def test_stored_margin_mse_is_zero_only_when_scaled_teacher_margins_match(
         )
         return loss.item() - plain
 
-    # 0.05 * (10 - 6) = 0.2 and 0.05 * (10 + 6) = 0.8 match the student margins.
     assert stored([6.0, -6.0]) == pytest.approx(0.0, abs=1e-6)
-    # Teacher margins 0.2 and 0.6 against student 0.2 and 0.8: MSE = 0.04 / 2.
     assert stored([6.0, -2.0]) == pytest.approx(0.02, abs=1e-6)
 
 
@@ -93,8 +90,6 @@ def test_listwise_kd_matches_kl_and_weights_only_scored_rows_info_nce(
         ).item()
 
     plain = loss(0.8, [0.6, 0.0])
-    # Student cosines for q0 are p0 0.8, n0 0.6, n1 0.0; at kd temperature 0.05 equal to the
-    # InfoNCE temperature, identical teacher scores give zero KL.
     lkd = {"listwise_kd_weight": 1.0, "kd_temperature": 0.05}
     assert loss(0.8, [0.6, 0.0], **lkd) - plain == pytest.approx(0.0, abs=1e-6)
     teacher = torch.log_softmax(torch.tensor([0.0, 0.6, 0.8]) / 0.05, 0)
@@ -102,7 +97,6 @@ def test_listwise_kd_matches_kl_and_weights_only_scored_rows_info_nce(
     expected = (teacher.exp() * (teacher - student)).sum().item()
     assert loss(0.0, [0.6, 0.8], **lkd) - plain == pytest.approx(expected, rel=1e-5)
 
-    # Only the scored row q0 is down-weighted; unscored q1 keeps its InfoNCE term.
     off, half, full = (loss(0.8, [0.6, 0.0], info_nce_weight=w) for w in (0.0, 0.5, 1.0))
     assert 0 < off < full
     assert half == pytest.approx((off + full) / 2, rel=1e-6)
@@ -110,7 +104,7 @@ def test_listwise_kd_matches_kl_and_weights_only_scored_rows_info_nce(
 
 def test_listwise_kd_loss_ignores_padding_and_keeps_gradients_finite() -> None:
     torch = pytest.importorskip("torch")
-    from src.bangla_embeddings.losses import listwise_kd_loss
+    from banglatok_embed.losses import listwise_kd_loss
 
     student = torch.tensor([[2.0, 1.0, 0.0], [3.0, -1.0, 99.0]], requires_grad=True)
     teacher = torch.tensor([[2.0, 1.0, 0.0], [3.0, -1.0, -99.0]])
@@ -158,8 +152,8 @@ def test_sanitize_keeps_aligned_grades_and_teacher_scores(tmp_path: Path) -> Non
 def test_stored_mode_trains_tiny_student_on_rows_without_scores(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
+    from banglatok_embed.student import build_student_encoder, export_student_hf_tokenizer
     from scripts import train_teacher
-    from src.bangla_embeddings.student import build_student_encoder, export_student_hf_tokenizer
 
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
@@ -289,15 +283,14 @@ def test_null_teacher_scores_treated_as_unscored_and_logged_in_manifest(
 
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    from scripts import train_student_contrastive, train_teacher
-    from src.bangla_embeddings.student import (
+    from banglatok_embed.student import (
         STUDENT_PRESETS,
         StudentConfig,
         build_student_encoder,
         export_student_hf_tokenizer,
     )
+    from scripts import train_student_contrastive, train_teacher
 
-    # First verify contrastive_batch_loss treats explicit null teacher_pos_score as unscored.
     def fake_encode(model, tokenizer, texts, **kwargs):
         return torch.tensor([VECTORS[t] for t in texts], requires_grad=True)
 
@@ -327,7 +320,6 @@ def test_null_teacher_scores_treated_as_unscored_and_logged_in_manifest(
         ).item()
         assert stored == pytest.approx(plain, abs=1e-6)
 
-    # End-to-end stored-mode run logs teacher_info in training_manifest.json.
     monkeypatch.setitem(STUDENT_PRESETS, "tiny", StudentConfig(1, 16, 4))
     student_dir = tmp_path / "student"
     export_student_hf_tokenizer(student_dir)

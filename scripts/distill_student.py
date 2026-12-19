@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _path in (REPO_ROOT, REPO_ROOT / "src"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 from scripts.eval_retrieval import POOLING_CHOICES  # noqa: E402
 from scripts.train_teacher import (  # noqa: E402
     E5_PREFIXES,
@@ -148,7 +149,7 @@ def distillation_batch_loss(
 ):
     import torch
 
-    from src.bangla_embeddings.losses import distillation_loss, relational_distillation_loss
+    from banglatok_embed.losses import distillation_loss, relational_distillation_loss
 
     raw_targets = [distill_text(r) for r in rows]
     prefixes = assign_prefixes(indexes, prefix_mode)
@@ -341,7 +342,7 @@ def main(argv: list[str] | None = None) -> None:
         import torch
         from transformers import AutoTokenizer
 
-        from src.bangla_embeddings.student import (
+        from banglatok_embed.student import (
             STUDENT_PRESETS,
             build_student_encoder,
             export_student_hf_tokenizer,

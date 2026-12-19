@@ -104,7 +104,7 @@ def export_student_hf_tokenizer(out_dir: str | Path, add_mask_token: bool = True
         "base_vocab_size": 27_760,
         "vocab_size": 27_776,
         "mask_token_id": 27_760 if add_mask_token else None,
-        "source_sha256": {name: EXPECTED_SHA256[name] for name in EXPECTED_SHA256},
+        "source_sha256": dict(EXPECTED_SHA256),
         "export_sha256": {
             name: sha256_file(out_dir / name)
             for name in ("tokenizer.json", "tokenizer_config.json")
@@ -154,8 +154,7 @@ def mean_pool_and_normalize(hidden_states: Any, attention_mask: Any) -> Any:
     mask = attention_mask.to(dtype=torch.bool).unsqueeze(-1)
     states = hidden_states.float().masked_fill(~mask, 0.0)
     pooled = states.sum(dim=1) / mask.sum(dim=1).clamp_min(1).float()
-    pooled = functional.normalize(pooled, p=2, dim=-1)
-    return pooled
+    return functional.normalize(pooled, p=2, dim=-1)
 
 
 def _source_piece_encoder(source_tokenizer: Any) -> Callable[[str], list[int]]:

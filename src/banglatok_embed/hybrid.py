@@ -20,6 +20,15 @@ BENGALI_SCRIPT_RE: re.Pattern[str] = re.compile(r"[\u0980-\u09ff]")
 _EMPTY_FLOAT32 = np.empty(0, dtype=np.float32)
 
 
+def _validate_nonneg_finite(name: str, value: float, *, upper: float | None = None) -> None:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
+        if upper is not None:
+            raise ValueError(f"{name} must be finite and in [0, {upper:g}], got {value!r}")
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    if upper is not None and value > upper:
+        raise ValueError(f"{name} must be finite and in [0, {upper:g}], got {value!r}")
+
+
 def validate_bm25_params(
     *,
     weight: float = 0.0,
@@ -27,12 +36,9 @@ def validate_bm25_params(
     b: float = DEFAULT_BM25_B,
 ) -> None:
     """Validate BM25 fusion hyperparameters."""
-    if isinstance(weight, bool) or not math.isfinite(weight) or weight < 0.0:
-        raise ValueError(f"bm25_weight must be finite and >= 0, got {weight!r}")
-    if isinstance(k1, bool) or not math.isfinite(k1) or k1 < 0.0:
-        raise ValueError(f"bm25_k1 must be finite and >= 0, got {k1!r}")
-    if isinstance(b, bool) or not math.isfinite(b) or not (0.0 <= b <= 1.0):
-        raise ValueError(f"bm25_b must be finite and in [0, 1], got {b!r}")
+    _validate_nonneg_finite("bm25_weight", weight)
+    _validate_nonneg_finite("bm25_k1", k1)
+    _validate_nonneg_finite("bm25_b", b, upper=1.0)
 
 
 def tokenize(text: str) -> list[str]:
@@ -170,23 +176,28 @@ class BM25Index:
                 matched.append((posting[0], posting[1], qtf))
         return matched
 
+    def _prepare_buffer(self, buf: np.ndarray | None, *, name: str) -> np.ndarray:
+        if buf is None:
+            return np.zeros(self.num_docs, dtype=np.float32)
+        if buf.shape != (self.num_docs,) or buf.dtype != np.float32:
+            raise ValueError(
+                f"{name} must have shape {(self.num_docs,)} and dtype float32, "
+                f"got {buf.shape} / {buf.dtype}"
+            )
+        buf.fill(0.0)
+        return buf
+
+    @staticmethod
+    def _accumulate(
+        scores: np.ndarray, matched: list[tuple[np.ndarray, np.ndarray, int]]
+    ) -> None:
+        for doc_ids, weights, qtf in matched:
+            scores[doc_ids] += weights if qtf == 1 else weights * np.float32(qtf)
+
     def score_query(self, query: str, *, out: np.ndarray | None = None) -> np.ndarray:
         """Compute BM25 scores for ``query`` against all indexed documents."""
-        if out is None:
-            scores = np.zeros(self.num_docs, dtype=np.float32)
-        else:
-            if out.shape != (self.num_docs,) or out.dtype != np.float32:
-                raise ValueError(
-                    f"out must have shape {(self.num_docs,)} and dtype float32, "
-                    f"got {out.shape} / {out.dtype}"
-                )
-            out.fill(0.0)
-            scores = out
-        for doc_ids, weights, qtf in self._matched_postings(query):
-            if qtf == 1:
-                scores[doc_ids] += weights
-            else:
-                scores[doc_ids] += weights * np.float32(qtf)
+        scores = self._prepare_buffer(out, name="out")
+        self._accumulate(scores, self._matched_postings(query))
         return scores
 
     def score_query_sparse(
@@ -203,21 +214,8 @@ class BM25Index:
             doc_ids, weights, qtf = matched[0]
             values = weights.copy() if qtf == 1 else weights * np.float32(qtf)
             return doc_ids, values, float(values.max())
-        if buf is None:
-            scores = np.zeros(self.num_docs, dtype=np.float32)
-        else:
-            if buf.shape != (self.num_docs,) or buf.dtype != np.float32:
-                raise ValueError(
-                    f"buf must have shape {(self.num_docs,)} and dtype float32, "
-                    f"got {buf.shape} / {buf.dtype}"
-                )
-            buf.fill(0.0)
-            scores = buf
-        for doc_ids, weights, qtf in matched:
-            if qtf == 1:
-                scores[doc_ids] += weights
-            else:
-                scores[doc_ids] += weights * np.float32(qtf)
+        scores = self._prepare_buffer(buf, name="buf")
+        self._accumulate(scores, matched)
         nz_ids = np.flatnonzero(scores)
         if nz_ids.size == 0:
             return self._empty_ids, _EMPTY_FLOAT32, 0.0
@@ -238,11 +236,7 @@ class BM25Index:
             return np.zeros(indices.size, dtype=np.float32)
         if indices.size >= self.num_docs // 4:
             scores = np.zeros(self.num_docs, dtype=np.float32)
-            for doc_ids, weights, qtf in matched:
-                if qtf == 1:
-                    scores[doc_ids] += weights
-                else:
-                    scores[doc_ids] += weights * np.float32(qtf)
+            self._accumulate(scores, matched)
             return scores[indices]
         out = np.zeros(indices.size, dtype=np.float32)
         for doc_ids, weights, qtf in matched:
@@ -256,10 +250,7 @@ class BM25Index:
                 continue
             out_idx = np.flatnonzero(valid)[hits]
             term_weights = weights[valid_pos[hits]]
-            if qtf == 1:
-                out[out_idx] += term_weights
-            else:
-                out[out_idx] += term_weights * np.float32(qtf)
+            out[out_idx] += term_weights if qtf == 1 else term_weights * np.float32(qtf)
         return out
 
 
@@ -286,10 +277,8 @@ def fuse_scores(
         )
     if gated or bm25_weight == 0.0 or dense_arr.size == 0:
         return dense_arr
-    if max_bm25 is not None and (
-        isinstance(max_bm25, bool) or not math.isfinite(max_bm25) or max_bm25 < 0.0
-    ):
-        raise ValueError(f"max_bm25 must be finite and >= 0, got {max_bm25!r}")
+    if max_bm25 is not None:
+        _validate_nonneg_finite("max_bm25", max_bm25)
     peak = float(np.max(bm25_arr)) if max_bm25 is None else float(max_bm25)
     if not math.isfinite(peak) or peak <= 0.0:
         return dense_arr

@@ -33,7 +33,7 @@ LATIN_RE = re.compile(r"[A-Za-z]")
 def _stream_dakshina_bn() -> dict[str, bytes]:
     extracted: dict[str, bytes] = {}
     found_targets: set[str] = set()
-    req = urllib.request.Request(TARBALL_URL, headers={"User-Agent": "bangla-embeddings/0.1"})
+    req = urllib.request.Request(TARBALL_URL, headers={"User-Agent": "banglatok-embed/0.1"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         with tarfile.open(fileobj=resp, mode="r|") as tf:
             for member in tf:

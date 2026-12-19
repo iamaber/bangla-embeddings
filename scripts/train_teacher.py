@@ -24,8 +24,9 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _path in (REPO_ROOT, REPO_ROOT / "src"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from scripts.common import sha256_file, write_manifest  # noqa: E402
 
@@ -399,7 +400,7 @@ def load_student_checkpoint(
 ) -> StudentCheckpoint:
     from transformers import AutoConfig, AutoModel
 
-    from src.bangla_embeddings.student import STUDENT_PRESETS
+    from banglatok_embed.student import STUDENT_PRESETS
 
     directory = directory.expanduser().resolve()
     manifest, files = verify_pinned_student_tokenizer(directory, parser)
@@ -517,7 +518,7 @@ def load_hf(model_id: str, revision: str | None = None, *, device="cpu", dtype=N
 def pool_and_normalize(hidden_states, attention_mask, pooling: str = "mean"):
     import torch.nn.functional as functional
 
-    from src.bangla_embeddings.student import mean_pool_and_normalize
+    from banglatok_embed.student import mean_pool_and_normalize
 
     if pooling == "cls":
         return functional.normalize(hidden_states[:, 0].float(), p=2, dim=-1)
@@ -606,7 +607,7 @@ def contrastive_batch_loss(
 ):
     import torch
 
-    from src.bangla_embeddings.losses import info_nce_loss, listwise_kd_loss, margin_mse_loss
+    from banglatok_embed.losses import info_nce_loss, listwise_kd_loss, margin_mse_loss
 
     negatives, edges = mine_negatives(rows, max_negatives)
     queries = [r["query"] for r in rows]
@@ -755,7 +756,7 @@ def balanced_source_order(row_sources, rng: random.Random, size: int) -> array.a
 def make_anchor_retention(model, tokenizer, anchors, args, runtime, *, prefixes):
     import torch
 
-    from src.bangla_embeddings.losses import english_retention_loss
+    from banglatok_embed.losses import english_retention_loss
 
     device, _, autocast = runtime
 

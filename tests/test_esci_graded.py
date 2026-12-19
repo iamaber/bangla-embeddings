@@ -56,8 +56,8 @@ def test_build_graded_row_orders_by_label_and_skips_exact_and_unclean() -> None:
 def test_near_wands_matches_equal_and_high_jaccard_token_sets() -> None:
     wands = [token_set("Bar Stool with Backrest")]
     assert near_wands(token_set("backrest bar stool with"), wands)
-    assert near_wands(token_set("bar stool with backrest black"), wands)  # 4/5
-    assert not near_wands(token_set("bar stool"), wands)  # 2/4
+    assert near_wands(token_set("bar stool with backrest black"), wands)
+    assert not near_wands(token_set("bar stool"), wands)
 
 
 def test_build_rows_applies_guards_and_drops_easy_v5_overlap() -> None:

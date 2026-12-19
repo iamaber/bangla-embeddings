@@ -45,9 +45,8 @@ from scripts.common import (  # noqa: E402
 )
 
 REPO_ID = "google-research-datasets/tydiqa"
-REVISION = "da78f23f9119363459acbaf46bf89426ff26c259"  # HF card: license apache-2.0
+REVISION = "da78f23f9119363459acbaf46bf89426ff26c259"
 CARD_URL = f"https://huggingface.co/datasets/{REPO_ID}/blob/{REVISION}/README.md"
-# LFS sha256 of each pinned train shard (from the HF tree API at REVISION), in shard order.
 SHARD_SHA256 = (
     "700742a20446def778bc9a0cbc3b352767e6744a5095cade74916aa4bec8545f",
     "669ea731c5beac5e25ce13a05473ff8b5002e2c7cfbbc28384d7a0a8732666c6",

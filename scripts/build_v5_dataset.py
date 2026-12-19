@@ -161,10 +161,8 @@ def build_v5_dataset(
     def ranked(keys: list[str], salt: str) -> list[str]:
         return sorted(keys, key=lambda k: _hash_key(seed, f"{salt}:{k}"))
 
-    # (a) contrastive: one pair per query, E positive, I hard negatives
     name = names["contrastive"]
     seen_queries = {_digest(r["query"]) for r in iter_jsonl(parent / name)}
-    # Queries with Irrelevant products come first so most pairs carry labeled hard negatives.
     candidates = ranked([q for q, j in judged.items() if j["E"] and q in queries], "esci:q")
     candidates.sort(key=lambda q: not judged[q]["I"])
     for qid in candidates:
@@ -206,7 +204,6 @@ def build_v5_dataset(
             }
         )
 
-    # (b) anchors and (c) distill: seeded product passages + queries, deduped per file
     def add_texts(
         kind: str,
         pool: dict[str, str],
@@ -268,8 +265,6 @@ def build_v5_dataset(
         is_query=True,
     )
 
-    # Re-filter parent rows with the current eval index (it can outgrow the one v4 was built
-    # with), append the ESCI rows, write atomically, then verify 0 leaks / 0 WANDS matches.
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".build-v5-", dir=output.parent) as temporary:
         staged = Path(temporary)

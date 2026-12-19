@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" role="img" aria-label="Quality vs Model Size Pareto Frontier">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" role="img" aria-label="Quality vs Model Size for Romanized Bengali and Native Bangla">
   <defs>
     <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0d1117"/>
@@ -7,100 +7,129 @@
     <style>
       .title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
       .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .axis { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .lbl { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .lblGreen { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6ee7b7; }
-      .lblBlue { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #7dd3fc; }
-      .note { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
+      .panel { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .axis { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .lbl { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .lblGreen { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6ee7b7; }
+      .lblBlue { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #7dd3fc; }
+      .note { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9ca3af; }
+      .foot { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
       .grid { stroke: #21262d; stroke-width: 1; }
       .axline { stroke: #30363d; stroke-width: 1.5; }
     </style>
   </defs>
 
-  <rect width="920" height="380" rx="14" fill="url(#bg2)"/>
-  <rect x="0.75" y="0.75" width="918.5" height="378.5" rx="13.5" fill="none" stroke="#30363d" stroke-width="1.5"/>
+  <rect width="920" height="400" rx="14" fill="url(#bg2)"/>
+  <rect x="0.75" y="0.75" width="918.5" height="398.5" rx="13.5" fill="none" stroke="#30363d" stroke-width="1.5"/>
 
-  <text x="32" y="38" class="title">Efficiency Frontier: 3-Pillar Mean nDCG@10 vs Parameter Count</text>
-  <text x="32" y="57" class="sub">3-Pillar Mean = average of Banglish Human, Bangla-Script Mean, and Zero-Shot WANDS-EN (higher &amp; further left is better)</text>
+  <text x="32" y="36" class="title">Quality vs Model Size: Romanized Bengali and Native Bangla (nDCG@10)</text>
+  <text x="32" y="55" class="sub">5.3x smaller than bge-m3 (107M / 427 MB vs 567M / 2.27 GB). Higher and further left is better. Baselines are dense-only.</text>
 
-  <!-- Plot area: x=80 (0M) to x=860 (650M) => 1.2 px/M; y=315 (0.55) to y=95 (0.90) => 628.57 px/unit -->
+  <text x="64" y="88" class="panel">Romanized Bengali (belebele-bn-latn, zero-shot)</text>
   <g>
-    <!-- Horizontal gridlines -->
-    <line x1="80" y1="315" x2="860" y2="315" class="axline"/>
-    <text x="70" y="319" text-anchor="end" class="axis">0.55</text>
+    <line x1="64" y1="325" x2="424" y2="325" class="axline"/>
+    <text x="56" y="329" text-anchor="end" class="axis">0.15</text>
 
-    <line x1="80" y1="252.1" x2="860" y2="252.1" class="grid"/>
-    <text x="70" y="256" text-anchor="end" class="axis">0.65</text>
+    <line x1="64" y1="265" x2="424" y2="265" class="grid"/>
+    <text x="56" y="269" text-anchor="end" class="axis">0.35</text>
 
-    <line x1="80" y1="189.3" x2="860" y2="189.3" class="grid"/>
-    <text x="70" y="193" text-anchor="end" class="axis">0.75</text>
+    <line x1="64" y1="205" x2="424" y2="205" class="grid"/>
+    <text x="56" y="209" text-anchor="end" class="axis">0.55</text>
 
-    <line x1="80" y1="126.4" x2="860" y2="126.4" class="grid"/>
-    <text x="70" y="130" text-anchor="end" class="axis">0.85</text>
+    <line x1="64" y1="145" x2="424" y2="145" class="grid"/>
+    <text x="56" y="149" text-anchor="end" class="axis">0.75</text>
 
-    <line x1="80" y1="95" x2="860" y2="95" class="grid"/>
-    <text x="70" y="99" text-anchor="end" class="axis">0.90</text>
+    <line x1="64" y1="115" x2="424" y2="115" class="grid"/>
+    <text x="56" y="119" text-anchor="end" class="axis">0.85</text>
 
-    <!-- Vertical gridlines -->
-    <line x1="80" y1="95" x2="80" y2="315" class="axline"/>
-    <text x="80" y="335" text-anchor="middle" class="axis">0M</text>
+    <line x1="64" y1="115" x2="64" y2="325" class="axline"/>
+    <text x="64" y="343" text-anchor="middle" class="axis">0M</text>
 
-    <line x1="200" y1="95" x2="200" y2="315" class="grid"/>
-    <text x="200" y="335" text-anchor="middle" class="axis">100M</text>
+    <line x1="184" y1="115" x2="184" y2="325" class="grid"/>
+    <text x="184" y="343" text-anchor="middle" class="axis">200M</text>
 
-    <line x1="320" y1="95" x2="320" y2="315" class="grid"/>
-    <text x="320" y="335" text-anchor="middle" class="axis">200M</text>
+    <line x1="304" y1="115" x2="304" y2="325" class="grid"/>
+    <text x="304" y="343" text-anchor="middle" class="axis">400M</text>
 
-    <line x1="440" y1="95" x2="440" y2="315" class="grid"/>
-    <text x="440" y="335" text-anchor="middle" class="axis">300M</text>
+    <line x1="424" y1="115" x2="424" y2="325" class="grid"/>
+    <text x="424" y="343" text-anchor="middle" class="axis">600M</text>
 
-    <line x1="560" y1="95" x2="560" y2="315" class="grid"/>
-    <text x="560" y="335" text-anchor="middle" class="axis">400M</text>
-
-    <line x1="680" y1="95" x2="680" y2="315" class="grid"/>
-    <text x="680" y="335" text-anchor="middle" class="axis">500M</text>
-
-    <line x1="800" y1="95" x2="800" y2="315" class="grid"/>
-    <text x="800" y="335" text-anchor="middle" class="axis">600M</text>
-
-    <text x="470" y="360" text-anchor="middle" class="axis">Total Parameters (Millions)</text>
+    <text x="244" y="362" text-anchor="middle" class="axis">Total Parameters (Millions)</text>
   </g>
 
-  <!-- Callout arrow from bge-m3 to banglatok-embed-base hybrid -->
-  <path d="M 745 190 Q 470 30 210 109" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5,5" opacity="0.75"/>
-  <rect x="515" y="108" width="188" height="24" rx="12" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
-  <text x="609" y="124" text-anchor="middle" class="lblGreen">5.3x smaller • +0.108 overall</text>
+  <path d="M 392 250 Q 230 236 130 150" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="5,5" opacity="0.75"/>
+  <rect x="148" y="190" width="168" height="22" rx="11" fill="#082f49" stroke="#38bdf8" stroke-width="1"/>
+  <text x="232" y="205" text-anchor="middle" class="lblBlue">5.3x smaller, 2.0x nDCG@10</text>
 
-  <!-- Data Points:
-       e5-base:   278M -> x=413.6, mean=(.5244+.7956+.5838)/3 = 0.6346 -> y=261.8
-       e5-large:  559M -> x=750.8, mean=(.6609+.8388+.6649)/3 = 0.7215 -> y=207.2
-       bge-m3:    567M -> x=760.4, mean=(.7060+.8490+.6762)/3 = 0.7437 -> y=193.2
-       ours dense:107M -> x=208.4, mean=(.9946+.8330+.6484)/3 = 0.8253 -> y=141.9
-       ours hyb:  107M -> x=208.4, mean=(.9946+.8629+.6985)/3 = 0.8520 -> y=125.1
-  -->
+  <circle cx="230.8" cy="300.6" r="8" fill="#484f58" stroke="#8b949e" stroke-width="1.5"/>
+  <text x="244" y="298" class="lbl">e5-base (278M)</text>
+  <text x="244" y="311" class="note">0.231 dense</text>
 
-  <!-- e5-base -->
-  <circle cx="413.6" cy="261.8" r="10" fill="#484f58" stroke="#8b949e" stroke-width="1.5"/>
-  <text x="430" y="259" class="lbl">e5-base (278M)</text>
-  <text x="430" y="274" class="note">0.635 mean • 1.11 GB</text>
+  <circle cx="399.4" cy="271.5" r="11" fill="#6e7681" stroke="#c9d1d9" stroke-width="1.5"/>
+  <text x="383" y="274" text-anchor="end" class="lbl">e5-large (559M)</text>
+  <text x="383" y="287" text-anchor="end" class="note">0.328 dense</text>
 
-  <!-- e5-large -->
-  <circle cx="750.8" cy="207.2" r="15" fill="#6e7681" stroke="#c9d1d9" stroke-width="1.5"/>
-  <text x="730" y="238" text-anchor="end" class="lbl">e5-large (559M)</text>
-  <text x="730" y="253" text-anchor="end" class="note">0.722 mean • 2.24 GB</text>
+  <circle cx="404.2" cy="253.9" r="12" fill="#f59e0b" stroke="#fde68a" stroke-width="2"/>
+  <text x="416" y="222" text-anchor="end" class="lbl">bge-m3 (567M)</text>
+  <text x="416" y="235" text-anchor="end" class="note">0.387 dense</text>
 
-  <!-- bge-m3 -->
-  <circle cx="760.4" cy="193.2" r="16" fill="#f59e0b" stroke="#fde68a" stroke-width="2"/>
-  <text x="782" y="188" class="lbl">bge-m3 (567M)</text>
-  <text x="782" y="203" class="note">0.744 mean • 2.27 GB</text>
+  <circle cx="128.2" cy="138.0" r="8.5" fill="#0ea5e9" stroke="#bae6fd" stroke-width="2"/>
+  <text x="144" y="133" class="lblBlue">banglatok-embed-base (107M)</text>
+  <text x="144" y="147" class="note">0.774 dense (script-gated)</text>
 
-  <!-- banglatok-embed-base dense -->
-  <circle cx="208.4" cy="148.5" r="9.5" fill="#0ea5e9" stroke="#bae6fd" stroke-width="2"/>
-  <text x="226" y="152" class="lblBlue">banglatok-embed-base (107M, dense)</text>
-  <text x="226" y="167" class="note">0.825 mean • 427 MB • 8 ms p50</text>
+  <text x="514" y="88" class="panel">Native Bangla Mean (Belebele + IndicQA + MIRACL)</text>
+  <g>
+    <line x1="514" y1="325" x2="874" y2="325" class="axline"/>
+    <text x="506" y="329" text-anchor="end" class="axis">0.76</text>
 
-  <!-- banglatok-embed-base hybrid -->
-  <circle cx="208.4" cy="123.5" r="11" fill="#10b981" stroke="#a7f3d0" stroke-width="2.5"/>
-  <text x="226" y="119" class="lblGreen">banglatok-embed-base + BM25 (hybrid)</text>
-  <text x="226" y="134" class="note">0.852 mean • 427 MB • beats bge-m3 on all 3 pillars</text>
+    <line x1="514" y1="272.5" x2="874" y2="272.5" class="grid"/>
+    <text x="506" y="276.5" text-anchor="end" class="axis">0.79</text>
+
+    <line x1="514" y1="220" x2="874" y2="220" class="grid"/>
+    <text x="506" y="224" text-anchor="end" class="axis">0.82</text>
+
+    <line x1="514" y1="167.5" x2="874" y2="167.5" class="grid"/>
+    <text x="506" y="171.5" text-anchor="end" class="axis">0.85</text>
+
+    <line x1="514" y1="115" x2="874" y2="115" class="grid"/>
+    <text x="506" y="119" text-anchor="end" class="axis">0.88</text>
+
+    <line x1="514" y1="115" x2="514" y2="325" class="axline"/>
+    <text x="514" y="343" text-anchor="middle" class="axis">0M</text>
+
+    <line x1="634" y1="115" x2="634" y2="325" class="grid"/>
+    <text x="634" y="343" text-anchor="middle" class="axis">200M</text>
+
+    <line x1="754" y1="115" x2="754" y2="325" class="grid"/>
+    <text x="754" y="343" text-anchor="middle" class="axis">400M</text>
+
+    <line x1="874" y1="115" x2="874" y2="325" class="grid"/>
+    <text x="874" y="343" text-anchor="middle" class="axis">600M</text>
+
+    <text x="694" y="362" text-anchor="middle" class="axis">Total Parameters (Millions)</text>
+  </g>
+
+  <line x1="578.2" y1="188.8" x2="578.2" y2="154.5" stroke="#34d399" stroke-width="1.6" stroke-dasharray="3,3" opacity="0.8"/>
+
+  <circle cx="680.8" cy="262.7" r="8" fill="#484f58" stroke="#8b949e" stroke-width="1.5"/>
+  <text x="695" y="260" class="lbl">e5-base (278M)</text>
+  <text x="695" y="273" class="note">0.796 dense</text>
+
+  <circle cx="849.4" cy="187.1" r="11" fill="#6e7681" stroke="#c9d1d9" stroke-width="1.5"/>
+  <text x="833" y="198" text-anchor="end" class="lbl">e5-large (559M)</text>
+  <text x="833" y="211" text-anchor="end" class="note">0.839 dense</text>
+
+  <circle cx="854.2" cy="169.3" r="12" fill="#f59e0b" stroke="#fde68a" stroke-width="2"/>
+  <text x="836" y="159" text-anchor="end" class="lbl">bge-m3 (567M)</text>
+  <text x="836" y="172" text-anchor="end" class="note">0.849 dense</text>
+
+  <circle cx="578.2" cy="197.3" r="8.5" fill="#0ea5e9" stroke="#bae6fd" stroke-width="2"/>
+  <text x="594" y="195" class="lblBlue">banglatok-embed-base</text>
+  <text x="594" y="209" class="note">0.833 dense (107M)</text>
+
+  <circle cx="578.2" cy="144.9" r="9.5" fill="#10b981" stroke="#a7f3d0" stroke-width="2.2"/>
+  <text x="594" y="140" class="lblGreen">+ BM25 (w=0.10)</text>
+  <text x="594" y="154" class="note">0.863 (ours only)</text>
+
+  <text x="32" y="387" class="foot">In-domain cross-script bitext is excluded from this frontier chart. BM25 was not evaluated on e5 or bge-m3 baselines.</text>
 </svg>
