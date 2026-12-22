@@ -3,20 +3,19 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.common import (  # noqa: E402
     DATA_SOURCES,
+    hf_input_entry,
     normalized,
+    read_json,
     sha256_file,
     write_jsonl,
     write_manifest,
@@ -27,150 +26,112 @@ REVISION = "d7e91454f5c8a85b82e2549453521a2b7a185c44"
 CARD_FILENAME = "README.md"
 DATA_FILENAME = "data/indicqa.bn.json"
 CARD_SHA256 = "384a9d2d2ef7e2a17dc6ed5665a486c7544e6ad586a45d766aefc634fefa2f3f"
-SOURCE_URL = "https://huggingface.co/datasets/ai4bharat/IndicQA"
-ATTRIBUTION = "AI4Bharat, IndicQA Bengali (indicqa.bn)."
-
-
-def _require(condition: bool, detail: str) -> None:
-    if not condition:
-        raise ValueError(detail)
-
-
-def _input(filename: str, path: Path) -> dict[str, str]:
-    return {
-        "url": f"https://huggingface.co/datasets/{REPO_ID}/resolve/{REVISION}/{filename}",
-        "revision": REVISION,
-        "sha256": sha256_file(path),
-    }
 
 
 def parse_records(
     raw: Path,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, object]]]:
-    """Parse answerable QA rows, deduplicating contexts, queries, and judgments."""
-    source = json.loads(raw.read_text(encoding="utf-8"))
-    _require(
-        isinstance(source, dict) and isinstance(source.get("data"), list),
-        "IndicQA: data must be a list",
-    )
-    documents: list[dict[str, str]] = []
-    queries: list[dict[str, str]] = []
-    qrels: list[dict[str, object]] = []
-    document_ids: dict[str, str] = {}
-    query_texts: dict[str, str] = {}
-    judgment_keys: set[tuple[str, str]] = set()
-    for article_index, article in enumerate(source["data"]):
-        _require(
-            isinstance(article, dict) and isinstance(article.get("paragraphs"), list),
-            f"IndicQA data[{article_index}]: invalid paragraphs",
-        )
-        for paragraph_index, paragraph in enumerate(article["paragraphs"]):
-            location = f"IndicQA data[{article_index}].paragraphs[{paragraph_index}]"
-            _require(isinstance(paragraph, dict), f"{location}: expected object")
-            _require(
-                isinstance(paragraph.get("context"), str),
-                f"{location}: missing or invalid context",
-            )
-            context = normalized(paragraph["context"])
-            _require(
-                isinstance(paragraph.get("qas"), list),
-                f"{location}: qas must be a list",
-            )
-            for question_index, qa in enumerate(paragraph["qas"]):
-                qloc = f"{location}.qas[{question_index}]"
-                _require(isinstance(qa, dict), f"{qloc}: expected object")
-                raw_id = qa.get("id")
-                _require(
-                    isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool),
-                    f"{qloc}: invalid id",
-                )
-                query_id = f"indicqa-bn-q-{raw_id}"
-                _require(
-                    isinstance(qa.get("question"), str),
-                    f"{qloc}: missing or invalid question",
-                )
-                question = normalized(qa["question"])
+    source = read_json(raw)
+    if not isinstance(source, dict) or not isinstance(source.get("data"), list):
+        raise ValueError("IndicQA: data must be a list")
+    documents, queries, qrels = [], [], []
+    doc_ids: dict[str, str] = {}
+    q_texts: dict[str, str] = {}
+    seen_qrels: set[tuple[str, str]] = set()
+    for a_i, article in enumerate(source["data"]):
+        if not isinstance(article, dict) or not isinstance(article.get("paragraphs"), list):
+            raise ValueError(f"IndicQA data[{a_i}]: invalid paragraphs")
+        for p_i, para in enumerate(article["paragraphs"]):
+            loc = f"IndicQA data[{a_i}].paragraphs[{p_i}]"
+            if (
+                not isinstance(para, dict)
+                or not isinstance(para.get("context"), str)
+                or not isinstance(para.get("qas"), list)
+            ):
+                raise ValueError(f"{loc}: invalid paragraph")
+            context = normalized(para["context"])
+            for q_i, qa in enumerate(para["qas"]):
+                qloc = f"{loc}.qas[{q_i}]"
+                if (
+                    not isinstance(qa, dict)
+                    or isinstance(raw_id := qa.get("id"), bool)
+                    or not isinstance(raw_id, (int, str))
+                ):
+                    raise ValueError(f"{qloc}: invalid qa or id")
                 answers = qa.get("answers")
-                _require(isinstance(answers, list), f"{qloc}: answers must be a list")
-                _require(
-                    all(
-                        isinstance(answer, dict) and isinstance(answer.get("text"), str)
-                        for answer in answers
-                    ),
-                    f"{qloc}: invalid answer",
-                )
-                if not any(normalized(answer["text"]) for answer in answers):
+                if (
+                    not isinstance(qa.get("question"), str)
+                    or not isinstance(answers, list)
+                    or not all(
+                        isinstance(a, dict) and isinstance(a.get("text"), str) for a in answers
+                    )
+                ):
+                    raise ValueError(f"{qloc}: invalid question or answers")
+                if not any(normalized(a["text"]) for a in answers):
                     continue
-                _require(bool(context), f"{qloc}: answerable question has blank context")
-                _require(bool(question), f"{qloc}: answerable question has blank question")
-
-                old_question = query_texts.get(query_id)
-                if old_question is not None and old_question != question:
+                question = normalized(qa["question"])
+                if not context or not question:
+                    raise ValueError(f"{qloc}: answerable question has blank context or question")
+                qid = f"indicqa-bn-q-{raw_id}"
+                if q_texts.get(qid, question) != question:
                     raise ValueError(f"{qloc}: conflicting question text for id {raw_id!r}")
-                if old_question is None:
-                    query_texts[query_id] = question
-                    queries.append({"id": query_id, "text": question})
-                document_id = document_ids.get(context)
-                if document_id is None:
-                    document_id = f"indicqa-bn-doc-{len(documents) + 1:06d}"
-                    document_ids[context] = document_id
-                    documents.append({"id": document_id, "text": context})
-                judgment = (query_id, document_id)
-                if judgment not in judgment_keys:
-                    judgment_keys.add(judgment)
-                    qrels.append({"query_id": query_id, "document_id": document_id, "grade": 1})
-    _require(
-        bool(documents and queries and qrels), "IndicQA parsing produced an empty required output"
-    )
+                if qid not in q_texts:
+                    q_texts[qid] = question
+                    queries.append({"id": qid, "text": question})
+                if (did := doc_ids.get(context)) is None:
+                    did = doc_ids[context] = f"indicqa-bn-doc-{len(documents) + 1:06d}"
+                    documents.append({"id": did, "text": context})
+                if (qid, did) not in seen_qrels:
+                    seen_qrels.add((qid, did))
+                    qrels.append({"query_id": qid, "document_id": did, "grade": 1})
+    if not (documents and queries and qrels):
+        raise ValueError("IndicQA parsing produced an empty required output")
     return documents, queries, qrels
 
 
 def stage(raw: Path, card: Path, sources: Path) -> None:
-    """Stage Bengali IndicQA with positive judgments only."""
-    card_digest = sha256_file(card)
-    _require(card_digest == CARD_SHA256, f"Unexpected IndicQA README SHA-256: {card_digest}")
+    if (card_sha := sha256_file(card)) != CARD_SHA256:
+        raise ValueError(f"Unexpected IndicQA README SHA-256: {card_sha}")
     documents, queries, qrels = parse_records(raw)
     directory = sources / "indicqa-bn-eval"
-    files = {
-        "documents.jsonl": write_jsonl(directory / "documents.jsonl", documents),
-        "queries.jsonl": write_jsonl(directory / "queries.jsonl", queries),
-        "qrels.jsonl": write_jsonl(directory / "qrels.jsonl", qrels),
-    }
-    manifest = {
-        "source": "IndicQA Bengali (indicqa.bn)",
-        "source_url": SOURCE_URL,
-        "license": "CC-BY-4.0",
-        "attribution": ATTRIBUTION,
-        "license_url": (
-            f"https://huggingface.co/datasets/{REPO_ID}/raw/{REVISION}/{CARD_FILENAME}"
-        ),
-        "use": (
-            "Held-out evaluation only (Tier 3 native Bengali retrieval). Never train or distill."
-        ),
-        "split": "indicqa.bn",
-        "grade_scale": [1],
-        "inputs": [_input(DATA_FILENAME, raw), _input(CARD_FILENAME, card)],
-        "limitations": ["QA rows without a nonblank answer were excluded."],
-        "files": files,
-    }
-    write_manifest(directory / "manifest.json", manifest)
+    write_manifest(
+        directory / "manifest.json",
+        {
+            "source": "IndicQA Bengali (indicqa.bn)",
+            "source_url": f"https://huggingface.co/datasets/{REPO_ID}",
+            "license": "CC-BY-4.0",
+            "attribution": "AI4Bharat, IndicQA Bengali (indicqa.bn).",
+            "license_url": f"https://huggingface.co/datasets/{REPO_ID}/raw/{REVISION}/{CARD_FILENAME}",
+            "use": "Held-out evaluation only. Never train or distill.",
+            "split": "indicqa.bn",
+            "grade_scale": [1],
+            "inputs": [
+                hf_input_entry(REPO_ID, REVISION, DATA_FILENAME, sha256_file(raw)),
+                hf_input_entry(REPO_ID, REVISION, CARD_FILENAME, card_sha),
+            ],
+            "limitations": ["QA rows without a nonblank answer were excluded."],
+            "files": {
+                "documents.jsonl": write_jsonl(directory / "documents.jsonl", documents),
+                "queries.jsonl": write_jsonl(directory / "queries.jsonl", queries),
+                "qrels.jsonl": write_jsonl(directory / "qrels.jsonl", qrels),
+            },
+        },
+    )
     print(
         f"Staged indicqa-bn-eval: {len(documents)} docs, {len(queries)} queries, {len(qrels)} qrels"
     )
 
 
-def main() -> None:
+def main() -> int:
     try:
         card = Path(hf_hub_download(REPO_ID, CARD_FILENAME, repo_type="dataset", revision=REVISION))
-        if sha256_file(card) != CARD_SHA256:
-            raise ValueError(
-                "Pinned IndicQA README license metadata did not match the reviewed card"
-            )
         raw = Path(hf_hub_download(REPO_ID, DATA_FILENAME, repo_type="dataset", revision=REVISION))
         stage(raw, card, DATA_SOURCES)
     except (HfHubHTTPError, LocalEntryNotFoundError) as exc:
-        print(f"Skipped indicqa-bn-eval: {exc}", file=sys.stderr)
+        print(f"Failed indicqa-bn-eval: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

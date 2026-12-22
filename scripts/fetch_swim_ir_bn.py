@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-"""Stage SWIM-IR monolingual Bengali and build deny-filtered contrastive rows for KD scoring.
-
-Stages the pinned ``bn`` split of ``nthakur/swim-ir-monolingual`` under
-``data/sources/swim-ir-bn/`` and writes a seeded, eval-clean sample of (query, positive) rows in
-the ``contrastive_train.jsonl`` schema (``negatives=[]``, ``source='swim-ir-bn'``, ``lang='bn'``)
-for ``scripts.score_reranker`` to mine negatives and attach teacher scores.
-"""
+"""Stage SWIM-IR monolingual Bengali and build deny-filtered contrastive rows for KD scoring."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import re
 import sys
 from collections import Counter
@@ -20,14 +12,16 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from huggingface_hub import hf_hub_download
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.check_leakage import build_eval_index, canonicalize  # noqa: E402
 from scripts.common import (  # noqa: E402
     DATA_DIR,
     DATA_SOURCES,
+    format_doc_text,
+    hash_key,
+    hf_input_entry,
+    iter_jsonl,
     normalized,
     sha256_file,
     write_jsonl,
@@ -41,7 +35,7 @@ CARD_URL = f"https://huggingface.co/datasets/{REPO_ID}/blob/{REVISION}/README.md
 LICENSE = "CC-BY-SA-4.0"
 SOURCE = "swim-ir-bn"
 STAGE_DIR = DATA_SOURCES / SOURCE
-DEFAULT_OUTPUT = DATA_DIR / "prepared" / "swim-bn-kd" / "contrastive_swim.jsonl"
+DEFAULT_OUTPUT = DATA_DIR / "prepared" / "kd-r1" / "contrastive_swim.jsonl"
 DEFAULT_EXISTING = DATA_DIR / "prepared" / "hillclimb-v5-clean" / "contrastive_train.jsonl"
 MIN_QUERY_WORDS = 3
 EXPECTED_PARQUET_SHA256 = "81afabf1c5f9304419ce2e191c4d6c876d57255ab1a74a3e4fb16fcf8162c3f5"
@@ -53,12 +47,7 @@ def log(message: str) -> None:
     print(f"[fetch_swim_ir_bn] {message}", flush=True)
 
 
-def _rank(seed: int, key: str) -> str:
-    return hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
-
-
-def stage() -> tuple[list[dict[str, str]], dict[str, object]]:
-    """Download the pinned Bengali parquet and stage it as pairs.jsonl with a manifest."""
+def stage(sources_dir: Path = DATA_SOURCES) -> tuple[list[dict[str, str]], dict[str, object]]:
     parquet = Path(hf_hub_download(REPO_ID, BN_PATH, repo_type="dataset", revision=REVISION))
     parquet_sha256 = sha256_file(parquet)
     if parquet_sha256 != EXPECTED_PARQUET_SHA256:
@@ -77,54 +66,31 @@ def stage() -> tuple[list[dict[str, str]], dict[str, object]]:
                 "text": normalized(raw["text"]),
             }
         )
-    files = {"pairs.jsonl": write_jsonl(STAGE_DIR / "pairs.jsonl", pairs)}
+    stage_dir = sources_dir / SOURCE
     manifest: dict[str, object] = {
         "source": "SWIM-IR monolingual Bengali (bn config, train split)",
         "source_url": f"https://huggingface.co/datasets/{REPO_ID}",
         "card_url": CARD_URL,
         "license": LICENSE,
-        "attribution": (
-            "Thakur et al., Leveraging LLMs for Synthesizing Training Data Across Many Languages "
-            "in Multilingual Dense Retrieval (SWIM-IR), NAACL 2024. Queries are PaLM-2 generated "
-            "from Bengali Wikipedia passages."
-        ),
+        "attribution": "Thakur et al., SWIM-IR, NAACL 2024 (PaLM-2 synthetic queries).",
         "use": "Synthetic Bengali query-passage pairs for cross-encoder distillation training.",
         "split": "train",
-        "inputs": [
-            {
-                "url": f"https://huggingface.co/datasets/{REPO_ID}/resolve/{REVISION}/{BN_PATH}",
-                "revision": REVISION,
-                "sha256": sha256_file(parquet),
-            }
-        ],
-        "limitations": [
-            "Synthetic LLM queries; about 45% are truncated mid-word or are copied statements.",
-            "Ids are bengali_<wiki id>#<passage>, prefix sometimes doubled; wiki ids match MIRACL.",
-        ],
-        "files": files,
+        "inputs": [hf_input_entry(REPO_ID, REVISION, BN_PATH, parquet_sha256)],
+        "files": {"pairs.jsonl": write_jsonl(stage_dir / "pairs.jsonl", pairs)},
     }
-    write_manifest(STAGE_DIR / "manifest.json", manifest)
-    log(f"staged {len(pairs)} pairs under {STAGE_DIR}")
+    write_manifest(stage_dir / "manifest.json", manifest)
+    log(f"staged {len(pairs)} pairs under {stage_dir}")
     return pairs, manifest
 
 
 def build_rows(
-    pairs: list[dict[str, str]],
-    *,
-    existing: Path,
-    sources_dir: Path,
-    seed: int,
-    sample: int,
+    pairs: list[dict[str, str]], *, existing: Path, sources_dir: Path, seed: int, sample: int
 ) -> tuple[list[dict[str, object]], dict[str, int], dict[str, int]]:
-    """Filter, dedupe and sample SWIM-IR pairs; return rows, step counts and deny-hit sources."""
     index = build_eval_index(sources_dir, require_complete=True)
     if not index.held_out_articles:
         raise SystemExit("eval index has no held-out articles; refusing to build unaudited rows")
-    with existing.open(encoding="utf-8") as handle:
-        seen_queries = {canonicalize(json.loads(line)["query"]) for line in handle if line.strip()}
-
-    counts: dict[str, int] = {"raw": len(pairs)}
-    deny_sources: Counter[str] = Counter()
+    seen_queries = {canonicalize(r["query"]) for r in iter_jsonl(existing)}
+    counts, deny_sources = {"raw": len(pairs)}, Counter()
 
     def keep(name: str, survivors: list[dict[str, str]]) -> list[dict[str, str]]:
         counts[f"after_{name}"] = len(survivors)
@@ -132,10 +98,10 @@ def build_rows(
         return survivors
 
     def clean(text: str) -> bool:
-        hit = index.match(text)
-        if hit is not None:
-            deny_sources[f"{hit['eval_source']}:{hit['eval_kind']}"] += 1
-        return hit is None
+        if (hit := index.match(text)) is None:
+            return True
+        deny_sources[f"{hit['eval_source']}:{hit['eval_kind']}"] += 1
+        return False
 
     rows = keep("question_mark", [p for p in pairs if p["query"].endswith(("?", "？"))])
     rows = keep(
@@ -143,34 +109,30 @@ def build_rows(
         [
             p
             for p in rows
-            if sum(map(bool, map(WORD.search, p["query"].split()))) >= MIN_QUERY_WORDS
+            if sum(bool(WORD.search(w)) for w in p["query"].split()) >= MIN_QUERY_WORDS
         ],
     )
     rows = keep(
         "held_out_article", [p for p in rows if p["article_id"] not in index.held_out_articles]
     )
     rows = keep("eval_deny_query", [p for p in rows if clean(p["query"])])
-    positive = {p["id"]: f"{p['title']} | {p['text']}" for p in rows}
+    positive = {p["id"]: format_doc_text(p["title"], p["text"]) for p in rows}
     rows = keep(
-        "eval_deny_positive",
-        [p for p in rows if clean(positive[p["id"]]) and clean(p["text"])],
+        "eval_deny_positive", [p for p in rows if clean(positive[p["id"]]) and clean(p["text"])]
     )
-
-    rows.sort(key=lambda p: _rank(seed, f"{p['id']}:{p['query']}"))
+    rows.sort(key=lambda p: hash_key(seed, f"{p['id']}:{p['query']}"))
     rows = keep(
         "existing_train_query", [p for p in rows if canonicalize(p["query"]) not in seen_queries]
     )
-    unique: list[dict[str, str]] = []
-    query_keys: set[str] = set()
-    passage_keys: set[str] = set()
+
+    unique, q_keys, p_keys = [], set(), set()
     for p in rows:
-        query_key, passage_key = canonicalize(p["query"]), canonicalize(positive[p["id"]])
-        if query_key not in query_keys and passage_key not in passage_keys:
-            query_keys.add(query_key)
-            passage_keys.add(passage_key)
+        qk, pk = canonicalize(p["query"]), canonicalize(positive[p["id"]])
+        if qk not in q_keys and pk not in p_keys:
+            q_keys.add(qk)
+            p_keys.add(pk)
             unique.append(p)
-    rows = keep("dedupe_query_and_passage", unique)
-    rows = keep("seeded_sample", rows[:sample])
+    rows = keep("seeded_sample", keep("dedupe_query_and_passage", unique)[:sample])
 
     out: list[dict[str, object]] = [
         {
@@ -188,15 +150,16 @@ def build_rows(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--existing", type=Path, default=DEFAULT_EXISTING, help="dedupe queries")
+    parser.add_argument("--existing", type=Path, default=DEFAULT_EXISTING)
     parser.add_argument("--sources-dir", type=Path, default=DATA_SOURCES)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sample", type=int, default=30_000)
     args = parser.parse_args(argv)
 
-    pairs, source_manifest = stage()
+    pairs, source_manifest = stage(args.sources_dir)
+    stage_manifest = args.sources_dir / SOURCE / "manifest.json"
     rows, counts, deny_sources = build_rows(
         pairs,
         existing=args.existing,
@@ -214,20 +177,13 @@ def main(argv: list[str] | None = None) -> None:
             "card_url": CARD_URL,
             "revision": REVISION,
             "source_manifest": {
-                "path": str(STAGE_DIR / "manifest.json"),
-                "sha256": sha256_file(STAGE_DIR / "manifest.json"),
+                "path": str(stage_manifest),
+                "sha256": sha256_file(stage_manifest),
             },
             "inputs": source_manifest["inputs"],
             "existing_queries": {"path": str(args.existing), "sha256": sha256_file(args.existing)},
             "seed": args.seed,
             "sample": args.sample,
-            "filters": {
-                "question_mark": "query ends with '?' (drops truncated/statement queries)",
-                "min_query_words": MIN_QUERY_WORDS,
-                "held_out_article": "MIRACL-dev / Mr. TyDi-test judged article ids",
-                "eval_deny": "check_leakage.build_eval_index(require_complete=True).match",
-                "dedupe": "canonical query and canonical positive, first in seeded order",
-            },
             "counts": counts,
             "eval_deny_hits": deny_sources,
             "files": {args.output.name: written},

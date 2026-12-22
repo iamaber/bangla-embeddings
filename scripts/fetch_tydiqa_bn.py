@@ -1,22 +1,10 @@
 #!/usr/bin/env python3
-"""Stage TyDi QA Bengali (primary task, train) and build eval-clean contrastive rows for KD scoring.
-
-Stages the Bengali rows of the pinned ``google-research-datasets/tydiqa`` ``primary_task`` train
-shards under ``data/sources/tydiqa-bn/`` (question, title and byte-offset-extracted passage
-candidates) and writes rows in the ``contrastive_train.jsonl`` schema: the annotated answer
-passage as positive and up to seven other passages of the same article, nearest first, as
-negatives (``source='tydiqa-bn-train'``, ``lang='bn'``) for ``scripts.score_reranker``. Because
-TyDi QA train overlaps 100% of MIRACL dev queries, rows must be filtered through held-out article
-titles and ``EvalDenyIndex`` (on both ``title | body`` and raw passage body) before training. The
-dev split is never read.
-"""
+"""Stage TyDi QA Bengali (primary task, train) and build eval-clean contrastive rows for KD."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
-import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -26,9 +14,7 @@ from typing import Any
 import pyarrow.parquet as pq
 from huggingface_hub import hf_hub_download
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.check_leakage import (  # noqa: E402
     ARTICLE_EVAL_SOURCES,
@@ -38,7 +24,10 @@ from scripts.check_leakage import (  # noqa: E402
 from scripts.common import (  # noqa: E402
     DATA_DIR,
     DATA_SOURCES,
+    hf_input_entry,
+    iter_jsonl,
     normalized,
+    read_json,
     sha256_file,
     write_jsonl,
     write_manifest,
@@ -65,15 +54,10 @@ SHARDS = {
     f"primary_task/train-{i:05d}-of-{len(SHARD_SHA256):05d}.parquet": sha
     for i, sha in enumerate(SHARD_SHA256)
 }
-COLUMNS = [
-    "question_text",
-    "document_title",
-    "document_url",
-    "language",
-    "document_plaintext",
-    "passage_answer_candidates",
-    "annotations",
-]
+COLUMNS = (
+    "question_text document_title document_url language document_plaintext "
+    "passage_answer_candidates annotations"
+).split()
 LICENSE = "Apache-2.0"
 SOURCE = "tydiqa-bn-train"
 STAGE_DIR = DATA_SOURCES / "tydiqa-bn"
@@ -83,10 +67,7 @@ DEFAULT_EXISTING = (
     DATA_DIR / "prepared" / "kd-r1" / "contrastive_swim.jsonl",
 )
 MAX_NEGATIVES = 7
-NEGATIVE_MIN_CHARS = 40
-NEGATIVE_MAX_CHARS = 1800
-DOC_ID = re.compile(r'^\{"id":\s*"(\d+)#')
-
+NEGATIVE_MIN_CHARS, NEGATIVE_MAX_CHARS = 40, 1800
 Deny = Callable[[str], str | None]
 
 
@@ -95,29 +76,19 @@ def log(message: str) -> None:
 
 
 def extract_passages(plaintext: str, starts: Iterable[int], ends: Iterable[int]) -> list[str]:
-    """Slice passage candidates out of ``plaintext`` by UTF-8 byte offsets, normalized."""
     data = plaintext.encode("utf-8")
     return [
-        normalized(data[start:end].decode("utf-8", errors="replace"))
-        for start, end in zip(starts, ends, strict=True)
+        normalized(data[s:e].decode("utf-8", errors="replace"))
+        for s, e in zip(starts, ends, strict=True)
     ]
 
 
 def answer_index(annotations: list[int], n_passages: int) -> int | None:
-    """Majority annotated passage index (lowest index on ties); None if no passage answer."""
     votes = Counter(i for i in annotations if 0 <= i < n_passages)
-    if not votes:
-        return None
-    return max(votes, key=lambda i: (votes[i], -i))
+    return max(votes, key=lambda i: (votes[i], -i)) if votes else None
 
 
 def build_row(item: dict[str, Any], deny: Deny) -> tuple[dict[str, Any] | None, Counter[str]]:
-    """Build one contrastive row from a staged TyDi item.
-
-    ``deny(text)`` returns an eval-source label when ``text`` leaks held-out data. Returns
-    ``(None, stats)`` when the item has no usable positive or its positive is denied; negatives
-    that are denied are dropped individually and counted in ``stats``.
-    """
     stats: Counter[str] = Counter()
     passages: list[str] = item["passages"]
     answer = answer_index(item["passage_annotations"], len(passages))
@@ -128,39 +99,34 @@ def build_row(item: dict[str, Any], deny: Deny) -> tuple[dict[str, Any] | None, 
         stats["empty_positive"] += 1
         return None, stats
     title = item["title"]
-    positive = f"{title} | {passages[answer]}"
-    hit = deny(positive) or deny(passages[answer])
-    if hit is not None:
+    positive = f"{title} | {passages[answer]}" if title else passages[answer]
+    if (hit := deny(positive) or deny(passages[answer])) is not None:
         stats[f"deny_positive:{hit}"] += 1
         return None, stats
 
     answered = {i for i in item["passage_annotations"] if i >= 0}
     seen = {canonicalize(passages[answer])}
     negatives: list[str] = []
-    order = sorted(
-        (j for j in range(len(passages)) if j not in answered),
-        key=lambda j: (abs(j - answer), j),
-    )
-    for j in order:
+    for j in sorted(
+        (j for j in range(len(passages)) if j not in answered), key=lambda j: (abs(j - answer), j)
+    ):
         if len(negatives) == MAX_NEGATIVES:
             break
         text = passages[j]
         if not NEGATIVE_MIN_CHARS <= len(text) <= NEGATIVE_MAX_CHARS:
             stats["negative_length"] += 1
             continue
-        key = canonicalize(text)
-        if key in seen:
+        if (key := canonicalize(text)) in seen:
             stats["negative_duplicate"] += 1
             continue
         seen.add(key)
-        negative = f"{title} | {text}"
-        hit = deny(negative) or deny(text)
-        if hit is not None:
+        negative = f"{title} | {text}" if title else text
+        if (hit := deny(negative) or deny(text)) is not None:
             stats[f"deny_negative:{hit}"] += 1
             continue
         negatives.append(negative)
 
-    row = {
+    return {
         "id": f"{SOURCE}:{item['id']}",
         "query": item["query"],
         "positive": positive,
@@ -170,41 +136,26 @@ def build_row(item: dict[str, Any], deny: Deny) -> tuple[dict[str, Any] | None, 
         "title": title,
         "document_url": item["url"],
         "answer_passage_index": answer,
-    }
-    return row, stats
+    }, stats
 
 
-def _item_id(query: str, url: str) -> str:
-    return hashlib.sha256(f"{url}\n{query}".encode()).hexdigest()[:16]
-
-
-def stage() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Download the pinned train shards, verify sha256, and stage Bengali items."""
-    items: list[dict[str, Any]] = []
-    inputs: list[dict[str, str]] = []
-    ids: set[str] = set()
+def stage(sources_dir: Path = DATA_SOURCES) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    items, inputs, ids = [], [], set()
     duplicate_items = 0
     for name, expected in SHARDS.items():
         path = Path(hf_hub_download(REPO_ID, name, repo_type="dataset", revision=REVISION))
-        digest = sha256_file(path)
-        if digest != expected:
+        if (digest := sha256_file(path)) != expected:
             raise ValueError(f"{name}: sha256 {digest} != pinned {expected}")
-        inputs.append(
-            {
-                "url": f"https://huggingface.co/datasets/{REPO_ID}/resolve/{REVISION}/{name}",
-                "revision": REVISION,
-                "sha256": digest,
-            }
-        )
+        inputs.append(hf_input_entry(REPO_ID, REVISION, name, digest))
         table = pq.read_table(path, columns=COLUMNS, filters=[("language", "=", "bengali")])
         for raw in table.to_pylist():
-            candidates = raw["passage_answer_candidates"]
             query, url = normalized(raw["question_text"]), raw["document_url"]
-            item_id = _item_id(query, url)
+            item_id = hashlib.sha256(f"{url}\n{query}".encode()).hexdigest()[:16]
             if item_id in ids:
                 duplicate_items += 1
                 continue
             ids.add(item_id)
+            cands = raw["passage_answer_candidates"]
             items.append(
                 {
                     "id": item_id,
@@ -214,93 +165,76 @@ def stage() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     "passage_annotations": raw["annotations"]["passage_answer_candidate_index"],
                     "passages": extract_passages(
                         raw["document_plaintext"],
-                        candidates["plaintext_start_byte"],
-                        candidates["plaintext_end_byte"],
+                        cands["plaintext_start_byte"],
+                        cands["plaintext_end_byte"],
                     ),
                 }
             )
         log(f"{name}: {len(items)} Bengali items so far")
-    files = {"items.jsonl": write_jsonl(STAGE_DIR / "items.jsonl", items)}
+    stage_dir = sources_dir / "tydiqa-bn"
     manifest: dict[str, Any] = {
         "source": "TyDi QA Bengali (primary task, train split)",
         "source_url": f"https://huggingface.co/datasets/{REPO_ID}",
         "card_url": CARD_URL,
         "license": LICENSE,
-        "attribution": (
-            "Clark et al., TyDi QA: A Benchmark for Information-Seeking Question Answering in "
-            "Typologically Diverse Languages, TACL 2020."
-        ),
-        "use": "Human Bengali questions with annotated Wikipedia answer passages for KD training.",
+        "attribution": "Clark et al., TyDi QA, TACL 2020.",
+        "use": "Human Bengali questions with annotated Wikipedia passages for KD training.",
         "split": "train",
         "inputs": inputs,
-        "limitations": [
-            (
-                "Dev split is not read; train split overlaps MIRACL dev queries and must always "
-                "be filtered through held-out article titles and EvalDenyIndex."
-            ),
-            "Passages are byte-offset slices of document_plaintext, NFC + whitespace normalized.",
-            "Item id is sha256(document_url + newline + question)[:16]; HF rows carry no id.",
-        ],
-        "files": files,
+        "files": {"items.jsonl": write_jsonl(stage_dir / "items.jsonl", items)},
         "duplicate_raw_items_skipped": duplicate_items,
     }
-    write_manifest(STAGE_DIR / "manifest.json", manifest)
-    log(f"staged {len(items)} items under {STAGE_DIR}")
+    write_manifest(stage_dir / "manifest.json", manifest)
+    log(f"staged {len(items)} items under {stage_dir}")
     return items, manifest
 
 
 def held_out_titles(sources_dir: Path, articles: set[str]) -> tuple[set[str], int]:
-    """Canonical titles of held-out article ids, read from the eval corpora ('title | text')."""
-    titles: set[str] = set()
-    mapped: set[str] = set()
-    paths: set[Path] = set()
+    """Canonical titles of held-out article IDs read from eval corpora."""
+    titles, mapped, paths = set(), set(), set()
     for name in ARTICLE_EVAL_SOURCES:
         eval_dir = sources_dir / name
-        manifest = json.loads((eval_dir / "manifest.json").read_text(encoding="utf-8"))
-        if (eval_dir / "documents.jsonl").is_file():
-            paths.add(eval_dir / "documents.jsonl")
-        else:
-            paths.add((eval_dir / manifest["corpus_source"] / "documents.jsonl").resolve())
+        doc_path = eval_dir / "documents.jsonl"
+        if not doc_path.is_file():
+            doc_path = (
+                eval_dir
+                / read_json(eval_dir / "manifest.json")["corpus_source"]
+                / "documents.jsonl"
+            ).resolve()
+        paths.add(doc_path)
     for path in sorted(paths):
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                match = DOC_ID.match(line)
-                if match is None or match.group(1) not in articles:
-                    continue
-                row = json.loads(line)
-                title = canonicalize(row["text"].partition(" | ")[0])
-                if title:
-                    titles.add(title)
-                    mapped.add(match.group(1))
+        for row in iter_jsonl(path):
+            art = str(row.get("id", "")).partition("#")[0]
+            if art not in articles:
+                continue
+            raw_title = row.get("title")
+            if not raw_title and " | " in str(row.get("text", "")):
+                raw_title = str(row["text"]).partition(" | ")[0]
+            if title := canonicalize(raw_title):
+                titles.add(title)
+                mapped.add(art)
+    if articles and not mapped:
+        raise ValueError("failed to map any held-out article IDs to corpus titles")
     return titles, len(mapped)
 
 
 def load_existing_queries(paths: Iterable[Path]) -> dict[str, str]:
-    """Canonical query -> source of the first existing training row with that query."""
     seen: dict[str, str] = {}
     for path in paths:
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    row = json.loads(line)
-                    seen.setdefault(canonicalize(row["query"]), row.get("source", path.name))
+        for row in iter_jsonl(path):
+            seen.setdefault(canonicalize(row["query"]), row.get("source", path.name))
     return seen
 
 
 def build_rows(
-    items: list[dict[str, Any]],
-    *,
-    existing: Iterable[Path],
-    sources_dir: Path,
+    items: list[dict[str, Any]], *, existing: Iterable[Path], sources_dir: Path
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter, build and dedupe rows; return rows and a report of step counts and hits."""
     index = build_eval_index(sources_dir, require_complete=True)
     if not index.held_out_articles:
         raise SystemExit("eval index has no held-out articles; refusing to build unaudited rows")
     titles, mapped = held_out_titles(sources_dir, index.held_out_articles)
     log(f"held-out titles: {len(titles)} from {mapped}/{len(index.held_out_articles)} articles")
     seen_queries = load_existing_queries(existing)
-
     counts: dict[str, int] = {"raw": len(items)}
     deny_hits: Counter[str] = Counter()
 
@@ -322,55 +256,56 @@ def build_rows(
         ],
     )
     items = keep("held_out_title", [i for i in items if canonicalize(i["title"]) not in titles])
-    query_ok: list[dict[str, Any]] = []
-    for item in items:
-        hit = deny(item["query"])
-        if hit is None:
-            query_ok.append(item)
-        else:
-            deny_hits[f"query:{hit}"] += 1
-    items = keep("eval_deny_query", query_ok)
+    items = keep(
+        "eval_deny_query",
+        [
+            i
+            for i in items
+            if (hit := deny(i["query"])) is None or deny_hits.update([f"query:{hit}"])
+        ],
+    )
 
-    built: list[dict[str, Any]] = []
-    row_stats: Counter[str] = Counter()
+    built, row_stats = [], Counter()
     for item in items:
         row, stats = build_row(item, deny)
         row_stats.update(stats)
         if row is not None:
             built.append(row)
-    for key, value in row_stats.items():
-        if key.startswith(("deny_positive:", "deny_negative:")):
-            deny_hits[key.replace("deny_", "", 1)] += value
+    deny_hits.update(
+        {
+            k.removeprefix("deny_"): v
+            for k, v in row_stats.items()
+            if k.startswith(("deny_positive:", "deny_negative:"))
+        }
+    )
     rows = keep("positive_and_eval_deny_positive", built)
 
-    existing_overlap: Counter[str] = Counter()
-    fresh: list[dict[str, Any]] = []
-    for row in rows:
-        source = seen_queries.get(canonicalize(row["query"]))
-        if source is None:
-            fresh.append(row)
-        else:
-            existing_overlap[source] += 1
-    rows = keep("existing_train_query", fresh)
+    overlap: Counter[str] = Counter()
+    rows = keep(
+        "existing_train_query",
+        [
+            r
+            for r in rows
+            if (src := seen_queries.get(canonicalize(r["query"]))) is None or overlap.update([src])
+        ],
+    )
 
-    unique: list[dict[str, Any]] = []
-    query_keys: set[str] = set()
-    passage_keys: set[str] = set()
+    unique, q_keys, p_keys = [], set(), set()
     for row in rows:
-        query_key, passage_key = canonicalize(row["query"]), canonicalize(row["positive"])
-        if query_key not in query_keys and passage_key not in passage_keys:
-            query_keys.add(query_key)
-            passage_keys.add(passage_key)
+        qk, pk = canonicalize(row["query"]), canonicalize(row["positive"])
+        if qk not in q_keys and pk not in p_keys:
+            q_keys.add(qk)
+            p_keys.add(pk)
             unique.append(row)
     rows = keep("dedupe_query_and_passage", unique)
 
-    report = {
+    return rows, {
         "counts": counts,
         "row_build_drops": {
             k: v for k, v in sorted(row_stats.items()) if not k.startswith("deny_")
         },
         "eval_deny_hits": dict(deny_hits.most_common()),
-        "existing_query_overlap_by_source": dict(existing_overlap.most_common()),
+        "existing_query_overlap_by_source": dict(overlap.most_common()),
         "negatives_per_row": dict(sorted(Counter(len(r["negatives"]) for r in rows).items())),
         "positives_over_1800_chars": sum(len(r["positive"]) > NEGATIVE_MAX_CHARS for r in rows),
         "held_out_titles": {
@@ -379,21 +314,22 @@ def build_rows(
             "distinct_titles": len(titles),
         },
     }
-    return rows, report
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument(
-        "--existing", type=Path, nargs="+", default=list(DEFAULT_EXISTING), help="dedupe queries"
-    )
+    parser.add_argument("--existing", type=Path, nargs="+", default=list(DEFAULT_EXISTING))
     parser.add_argument("--sources-dir", type=Path, default=DATA_SOURCES)
     args = parser.parse_args(argv)
 
-    items, source_manifest = stage()
+    items, source_manifest = stage(args.sources_dir)
     rows, report = build_rows(items, existing=args.existing, sources_dir=args.sources_dir)
     written = write_jsonl(args.output, rows)
+
+    def _ref(p: Path) -> dict[str, str]:
+        return {"path": str(p), "sha256": sha256_file(p)}
+
     write_manifest(
         args.output.with_name(f"{args.output.stem}.manifest.json"),
         {
@@ -402,28 +338,9 @@ def main(argv: list[str] | None = None) -> None:
             "license": LICENSE,
             "card_url": CARD_URL,
             "revision": REVISION,
-            "source_manifest": {
-                "path": str(STAGE_DIR / "manifest.json"),
-                "sha256": sha256_file(STAGE_DIR / "manifest.json"),
-            },
+            "source_manifest": _ref(args.sources_dir / "tydiqa-bn" / "manifest.json"),
             "inputs": source_manifest["inputs"],
-            "existing_queries": [
-                {"path": str(path), "sha256": sha256_file(path)} for path in args.existing
-            ],
-            "filters": {
-                "passage_answer": "any annotation has passage_answer_candidate_index >= 0; "
-                "positive = majority-voted passage (lowest index on ties)",
-                "held_out_title": "document_title canonically equals a title of a MIRACL-dev / "
-                "Mr. TyDi-test judged article (ids mapped to titles via the eval corpora)",
-                "eval_deny": "check_leakage.build_eval_index(require_complete=True).match on "
-                "query and '<title> | <passage>' positive (row dropped) and negatives (negative "
-                "dropped)",
-                "negatives": f"up to {MAX_NEGATIVES} non-answer passages of the same article, "
-                f"{NEGATIVE_MIN_CHARS}-{NEGATIVE_MAX_CHARS} chars, nearest the answer first, "
-                "canonical-deduped",
-                "existing_train_query": "canonical query not in --existing files",
-                "dedupe": "canonical query and canonical positive, first in shard order",
-            },
+            "existing_queries": [_ref(p) for p in args.existing],
             **report,
             "files": {args.output.name: written},
         },
