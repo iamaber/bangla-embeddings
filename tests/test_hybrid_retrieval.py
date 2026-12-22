@@ -288,13 +288,14 @@ def test_eval_and_benchmark_suite_cli_hybrid_flags(
 
     base = dict(source="mini", model="toy-model", query_prefix="", passage_prefix="")
     eval_retrieval.main(cli_args(**base, bm25_weight=0.4, bm25_k1=1.2, bm25_b=0.6))
-    rep = read_json(out_dir / "toy-model__mini__queries__full__bm25w0.4.json")
+    rep = read_json(out_dir / "toy-model__mini__queries__full__bm25w0.4_k11.2_b0.6.json")
     assert rep["ndcg@10"] == 1.0 and (
         rep["bm25_weight"],
         rep["bm25_k1"],
         rep["bm25_b"],
         rep["bm25_script_gate"],
     ) == (0.4, 1.2, 0.6, True)
+    assert rep["query_file_sha256"] and rep["documents_file_sha256"] and rep["qrels_file_sha256"]
     eval_retrieval.main(cli_args(**base, bm25_weight=0.4, no_bm25_script_gate=True))
     assert not read_json(out_dir / "toy-model__mini__queries__full__bm25w0.4_nogate.json")[
         "bm25_script_gate"
@@ -390,6 +391,14 @@ def test_eval_and_benchmark_suite_cli_hybrid_flags(
     full = read_json(tmp_path / "full-logged.json")
     synthetic = "miracl-bn-dev-synthetic-banglish-v2"
     assert synthetic not in hyb["benchmarks"] and full["benchmarks"][synthetic]["synthetic"] is True
+    # First shared-corpus benchmark counts encoded docs; second reuses them (0).
+    assert (
+        full["benchmarks"]["belebele-bn"]["num_encoded_documents"] == 2
+        and full["benchmarks"]["belebele-bn-latn"]["num_encoded_documents"] == 0
+        and full["benchmarks"]["miracl-bn-dev"]["num_encoded_documents"] == 2
+        and full["benchmarks"][synthetic]["num_encoded_documents"] == 0
+    )
+    assert full["work_items"] == 12 + 8 * 3
     (run,) = runs
     assert (
         run.init["project"] == "proj"
@@ -414,10 +423,29 @@ def test_eval_and_benchmark_suite_cli_hybrid_flags(
         and "bm25_gated_queries" in out
         and synthetic in out
     )
-    # Warn when comparing two reports whose benchmark query_file_sha256 differs.
+    # Warn when comparing two reports whose provenance hashes differ or are missing.
     altered = read_json(tmp_path / "dense.json")
     altered["benchmarks"]["belebele-bn"]["query_file_sha256"] = "a" * 64
     hyb["benchmarks"]["belebele-bn"]["query_file_sha256"] = "b" * 64
-    assert "query_file_sha256 differs" in benchmark_suite.render_markdown([altered, hyb])
+    altered["benchmarks"]["belebele-bn"]["documents_file_sha256"] = "c" * 64
+    hyb["benchmarks"]["belebele-bn"]["documents_file_sha256"] = "d" * 64
+    altered["benchmarks"]["belebele-bn"]["qrels_file_sha256"] = "e" * 64
+    md = benchmark_suite.render_markdown([altered, hyb])
+    assert (
+        "query_file_sha256 differs" in md
+        and "documents_file_sha256 differs" in md
+        and "qrels_file_sha256 unknown" in md
+        and "query_file_sha256 unknown" in md
+    )
+    # Verify pairs.jsonl sources also populate query_file_sha256.
+    pairs_dir = tmp_path / "sources" / "pairs-mini"
+    pairs_dir.mkdir(parents=True)
+    (pairs_dir / "pairs.jsonl").write_text(
+        '{"id":"1","bn":"বাংলা","banglish":"bangla"}\n', encoding="utf-8"
+    )
+    (pairs_dir / "manifest.json").write_text('{"files":{"pairs.jsonl":{}}}', encoding="utf-8")
+    assert real_load("pairs-mini", sources_root=tmp_path / "sources").provenance[
+        "query_file_sha256"
+    ]
     benchmark_suite.main(cli_args(**common, bm25_weight=0.25))
     assert (tmp_path / "toy-model__fast__bm25w0.25.json").is_file()

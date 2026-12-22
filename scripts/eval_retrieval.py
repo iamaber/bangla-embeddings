@@ -93,24 +93,28 @@ def load_dataset(
     if "pairs.jsonl" in manifest["files"]:
         if query_file is not None:
             raise ValueError("--query-file is not supported for pairs.jsonl sources")
+        pairs_path = source_dir / "pairs.jsonl"
         documents, queries, qrels = {}, {}, {}
-        for row in iter_jsonl(source_dir / "pairs.jsonl"):
+        for row in iter_jsonl(pairs_path):
             pid = row["id"]
             documents[pid] = row["bn"]
             queries[pid] = row["banglish"] if "banglish" in row else row["en"]
             qrels[pid] = {pid: 1}
         provenance["query_file"] = "pairs.jsonl"
+        provenance["query_file_sha256"] = sha256_file(pairs_path)
     else:
         corpus_dir = (source_dir / manifest.get("corpus_source", ".")).resolve()
         if not corpus_dir.is_relative_to(sources_root.resolve()):
             raise ValueError(f"{manifest_path}: corpus_source escapes {sources_root}")
         if corpus_dir != source_dir:
             provenance["corpus_manifest_sha256"] = sha256_file(corpus_dir / "manifest.json")
-        documents = {row["id"]: row["text"] for row in iter_jsonl(corpus_dir / "documents.jsonl")}
+        docs_path = corpus_dir / "documents.jsonl"
+        documents = {row["id"]: row["text"] for row in iter_jsonl(docs_path)}
         query_path = source_dir / (query_file or "queries.jsonl")
         queries = {row["id"]: row["text"] for row in iter_jsonl(query_path)}
+        qrels_path = source_dir / "qrels.jsonl"
         qrels = {qid: {} for qid in queries}
-        for row in iter_jsonl(source_dir / "qrels.jsonl"):
+        for row in iter_jsonl(qrels_path):
             qid, did = row["query_id"], row["document_id"]
             if qid in qrels:
                 if did not in documents:
@@ -118,6 +122,8 @@ def load_dataset(
                 qrels[qid][did] = row["grade"]
         provenance["query_file"] = str(query_file or "queries.jsonl")
         provenance["query_file_sha256"] = sha256_file(query_path)
+        provenance["documents_file_sha256"] = sha256_file(docs_path)
+        provenance["qrels_file_sha256"] = sha256_file(qrels_path)
 
     if not documents or not queries:
         raise ValueError(f"{source}: evaluation requires at least one document and one query")
@@ -188,6 +194,7 @@ def evaluate_dataset(
     batch_size: int = 16,
     chunk_size: int = 16_384,
     precomputed_docs: tuple[list[str], np.ndarray, float] | None = None,
+    count_precomputed_docs: bool = False,
     bm25_weight: float = 0.0,
     bm25_k1: float = DEFAULT_BM25_K1,
     bm25_b: float = DEFAULT_BM25_B,
@@ -213,7 +220,7 @@ def evaluate_dataset(
     queries, queries_per_second = _encode(dataset.queries, embed, query_prefix, batch_size)
     if precomputed_docs is not None:
         doc_ids, vectors, docs_per_second = precomputed_docs
-        encoded_docs = 0
+        encoded_docs = len(doc_ids) if count_precomputed_docs else 0
     elif documents:
         doc_ids, vectors, docs_per_second = encode_documents(
             documents, embed, passage_prefix=passage_prefix, batch_size=batch_size
@@ -486,6 +493,8 @@ def main(argv: list[str] | None = None) -> None:
         parser,
         "--name",
         bm25_weight=args.bm25_weight,
+        bm25_k1=args.bm25_k1,
+        bm25_b=args.bm25_b,
         bm25_script_gate=args.bm25_script_gate,
     )
     dataset = load_dataset(args.source, args.query_file)

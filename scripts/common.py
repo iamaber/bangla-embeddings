@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from banglatok_embed.hybrid import DEFAULT_BM25_B, DEFAULT_BM25_K1  # noqa: E402
 from banglatok_embed.student import (  # noqa: E402
     sha256_file as sha256_file,
 )
@@ -152,13 +153,21 @@ def format_output_stem(
     flag: str,
     *,
     bm25_weight: float = 0.0,
+    bm25_k1: float = DEFAULT_BM25_K1,
+    bm25_b: float = DEFAULT_BM25_B,
     bm25_script_gate: bool = True,
 ) -> str:
     """Build and validate a safe filename stem for eval/benchmark reports."""
     if explicit is None:
         all_parts = list(parts)
         if bm25_weight > 0.0:
-            suffix = f"bm25w{bm25_weight:g}" + ("" if bm25_script_gate else "_nogate")
+            suffix = f"bm25w{bm25_weight:g}"
+            if bm25_k1 != DEFAULT_BM25_K1:
+                suffix += f"_k1{bm25_k1:g}"
+            if bm25_b != DEFAULT_BM25_B:
+                suffix += f"_b{bm25_b:g}"
+            if not bm25_script_gate:
+                suffix += "_nogate"
             all_parts.append(suffix)
         stem = re.sub(r"[^\w.-]+", "-", "__".join(all_parts))
     else:

@@ -120,22 +120,32 @@ def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
         lines.append(_row("bm25_weight", [r.get("bm25_weight", 0.0) for r in reports]))
         lines.append(_row("bm25_gated_queries", [r.get("bm25_gated_queries", 0) for r in reports]))
     keys = dict.fromkeys(key for r in reports for key in r["benchmarks"])
-    mismatched = [
-        key
-        for key in keys
-        if len(
-            {
-                sha
-                for r in reports
-                if (row := r["benchmarks"].get(key)) and (sha := row.get("query_file_sha256"))
-            }
-        )
-        > 1
-    ]
-    if mismatched:
-        lines.append(
-            f"\n> Warning: query_file_sha256 differs across reports for: {', '.join(mismatched)}"
-        )
+    if len(reports) > 1:
+        for field in ("query_file_sha256", "documents_file_sha256", "qrels_file_sha256"):
+            mismatched, unknown = [], []
+            for key in keys:
+                rows = [r["benchmarks"][key] for r in reports if key in r["benchmarks"]]
+                if len(rows) < 2:
+                    continue
+                if field != "query_file_sha256" and all(
+                    row.get("query_file") == "pairs.jsonl" for row in rows
+                ):
+                    continue
+                hashes = [row.get(field) for row in rows]
+                present = {h for h in hashes if h}
+                if len(present) > 1:
+                    mismatched.append(key)
+                elif any(not h for h in hashes) and (field == "query_file_sha256" or present):
+                    unknown.append(key)
+            if mismatched:
+                lines.append(
+                    f"\n> Warning: {field} differs across reports for: {', '.join(mismatched)}"
+                )
+            if unknown:
+                lines.append(
+                    f"\n> Warning: {field} unknown (missing in one or more reports) for: "
+                    f"{', '.join(unknown)}"
+                )
     for metric, title in METRICS:
         lines += ["", f"## {title}", "", *_table("Benchmark", reports)]
         for key in keys:
@@ -197,6 +207,8 @@ def main(argv: list[str] | None = None) -> None:
         parser,
         "--tag",
         bm25_weight=args.bm25_weight,
+        bm25_k1=args.bm25_k1,
+        bm25_b=args.bm25_b,
         bm25_script_gate=args.bm25_script_gate,
     )
     specs = SUITES[args.suite]
@@ -220,7 +232,10 @@ def main(argv: list[str] | None = None) -> None:
             or spec.source
         )
         cached = doc_cache.get(corpus_key)
-        if cached is None and spec.source in shared_sources and dataset.documents:
+        newly_encoded_docs = (
+            cached is None and spec.source in shared_sources and bool(dataset.documents)
+        )
+        if newly_encoded_docs:
             cached = doc_cache[corpus_key] = encode_documents(
                 dataset.documents,
                 embed,
@@ -251,6 +266,7 @@ def main(argv: list[str] | None = None) -> None:
             passage_prefix=args.passage_prefix,
             batch_size=args.batch_size,
             precomputed_docs=cached,
+            count_precomputed_docs=newly_encoded_docs,
             bm25_weight=args.bm25_weight,
             bm25_k1=args.bm25_k1,
             bm25_b=args.bm25_b,
