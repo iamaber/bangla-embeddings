@@ -119,13 +119,13 @@ def search(query: str, bm25_weight: float = 0.10):
 
 ## Why banglatok-embed
 
-- **Compact vocabulary:** Replacing XLM-R's 250k vocabulary (256M embedding params) with [banglatok](https://github.com/iamaber/banglatok) `bn-bpe-28k` (21.3M embedding params) shrinks total size to 107M parameters.
-- **Cross-script retrieval:** Queries written in romanized Bengali retrieve native Bengali passages without losing native Bangla or English product retrieval.
-- **Audited evaluation:** All 42,994 documents and 480 queries of `wayfair/WANDS` are excluded from training and verified at zero exact and zero 8-word shingle matches.
+- The model replaces XLM-R's 250k vocabulary (256M embedding params) with the [banglatok](https://github.com/iamaber/banglatok) `bn-bpe-28k` vocabulary (21.3M embedding params). The total is 107M parameters.
+- Romanized Bengali queries retrieve native Bengali passages. On `belebele-bn-latn` the model scores 0.774 nDCG@10, and `bge-m3` scores 0.387.
+- Training excludes all 42,994 documents and 480 queries of `wayfair/WANDS`. The leakage audit found zero exact matches and zero 8-word shingle matches.
 
 ## Benchmarks
 
-Evaluated with `scripts/benchmark_suite.py --suite full` (nDCG@10, bf16, `max_length=512`, `candidate_mode=full`, 62,479 work items, 0 errors).
+All scores are nDCG@10 from `scripts/benchmark_suite.py --suite full` with bf16, `max_length=512`, and `candidate_mode=full`. Each run covered 62,479 work items with 0 errors.
 
 | Benchmark | Split | Docs | e5-base | e5-large | bge-m3 | ours (dense) | ours + BM25 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -140,7 +140,7 @@ Evaluated with `scripts/benchmark_suite.py --suite full` (nDCG@10, bf16, `max_le
 | dakshina-bn-test | In-domain bitext | 4,995 | 0.4198 | 0.5774 | 0.6208 | **0.9971** | **0.9971** |
 
 Fairness notes:
-- Baselines are dense-only; BM25 (`w=0.10`, single dev-chosen weight) was not evaluated on e5 or bge-m3 and would also lift them.
+- Baselines are dense-only. We did not run BM25 fusion (`w=0.10`, one weight chosen on dev data) with e5 or bge-m3, and it may raise their scores too.
 - In-domain splits (`miracl-bn-dev`, `miracl-bn-banglish`, `banglatlit-bn-test`, `dakshina-bn-test`) share source distributions with training while baselines are zero-shot.
 - `indicqa-bn-eval` has 250 docs, so dense 0.8391 vs bge-m3 0.8362 is within noise.
 
@@ -160,16 +160,16 @@ Fairness notes:
 | intfloat/multilingual-e5-large | 559.9M | 256.0M | 2,240 MB | 75.0 ms |
 | **iamaber/banglatok-embed-base** | **106.8M** | **21.3M** | **427 MB** | **32.9 ms** |
 
-On Apple M5 MPS (`fp16`), `banglatok-embed-base` with hybrid BM25 (`w=0.10`) runs in 6.5 to 8.0 ms p50 per query.
+On Apple M5 MPS with `fp16`, `banglatok-embed-base` with hybrid BM25 (`w=0.10`) takes 6.5 to 8.0 ms p50 per query on the `belebele-bn` and `indicqa-bn-eval` corpora, which hold 250 to 488 documents.
 
 ## Training
 
 ```mermaid
 flowchart LR
-    T[Dual Teachers] --> S1[Stage 1: Dense Distillation]
-    S1 --> S2A[Stage 2a: Bengali Reranker KD]
-    S1 --> S2B[Stage 2b: English Reranker KD]
-    S1 --> M[Stage 3: 3-Way Soup]
+    T[Dual teachers] --> S1[Stage 1: dense distillation]
+    S1 --> S2A[Stage 2a: Bengali reranker KD]
+    S1 --> S2B[Stage 2b: English reranker KD]
+    S1 --> M[Stage 3: 3-way soup]
     S2A --> M
     S2B --> M
     M --> OUT[banglatok-embed-base]
@@ -185,7 +185,9 @@ flowchart LR
 <details>
 <summary>Script-gated BM25 design notes</summary>
 
-Reciprocal Rank Fusion dropped `belebele-bn` nDCG@10 by 0.035 to 0.131 in local runs, and lexical BM25 finds zero overlap when Latin-script Banglish queries search Bengali-script passages. [`src/banglatok_embed/hybrid.py`](src/banglatok_embed/hybrid.py) uses max-normalized linear fusion (`dense_cos + bm25_weight * (bm25 / max_bm25)`), automatically skips BM25 when the corpus contains Bengali Unicode (`U+0980` to `U+09FF`) and the query contains none (all 8,744 cross-script queries in `--suite full` gated automatically), and runs exact chunked top-k over 50k docs with 1.5s index time and ~2 ms query overhead.
+Reciprocal Rank Fusion lowered `belebele-bn` nDCG@10 by 0.035 to 0.131 in local runs. Lexical BM25 finds zero term overlap when Latin-script Banglish queries search Bengali-script passages.
+
+[`src/banglatok_embed/hybrid.py`](src/banglatok_embed/hybrid.py) uses max-normalized linear fusion, `dense_cos + bm25_weight * (bm25 / max_bm25)`. It skips BM25 when the corpus contains Bengali Unicode (`U+0980` to `U+09FF`) and the query contains none. In `--suite full`, this gate skipped BM25 for 8,744 queries. Exact chunked top-k over 50k documents takes 1.5 s to index and adds about 2 ms per query.
 
 </details>
 
@@ -199,7 +201,13 @@ uv run python scripts/verify_tokenizer.py
 uv run --extra eval --extra dev pytest -q tests
 ```
 
-Stage the evaluation sources under `data/sources/` (`scripts/fetch_*.py`), `data/prepared/wands_split/wands_eval/queries.jsonl` (`scripts/build_training_splits.py`), and `data/eval_synthetic/miracl-bn-dev-synthetic-banglish.jsonl` (`scripts/generate_banglish_views.py`; see [docs/DATASETS.md](docs/DATASETS.md) for dataset provenance and anti-leakage rules), then run the benchmark suite against the published Hugging Face weights:
+Stage the evaluation data with these scripts:
+
+- `scripts/fetch_*.py` writes the sources under `data/sources/`.
+- `scripts/build_training_splits.py` writes `data/prepared/wands_split/wands_eval/queries.jsonl`.
+- `scripts/generate_banglish_views.py` writes `data/eval_synthetic/miracl-bn-dev-synthetic-banglish.jsonl`.
+
+[docs/DATASETS.md](docs/DATASETS.md) lists dataset provenance and anti-leakage rules. Then run the benchmark suite against the published Hugging Face weights:
 
 ```bash
 uv run --extra eval python scripts/benchmark_suite.py --suite full \
@@ -217,7 +225,7 @@ uv run --extra eval python scripts/benchmark_suite.py --suite full \
 | Component | License | Notes |
 |---|---|---|
 | Repository code | [MIT](LICENSE) | Training, evaluation, and pure-NumPy hybrid search code |
-| Model weights & bundled tokenizer | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) | Commercial use needs legal review; bundles `bn-bpe-28k` (`CC-BY-SA-4.0`) and trains on share-alike datasets (`Dakshina`, `OpenSLR-53`, `SWIM-IR` with PaLM-2 queries; no NC/NC-SA data) |
+| Model weights and bundled tokenizer | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) | Commercial use needs legal review; bundles `bn-bpe-28k` (`CC-BY-SA-4.0`) and trains on share-alike datasets (`Dakshina`, `OpenSLR-53`, `SWIM-IR` with PaLM-2 queries; no NC/NC-SA data) |
 
 Pinned `bn-bpe-28k.bntok` SHA-256: `508296ae9114772a24304f21f7b84e5399a5daf3eb75e0ca84865c357fd258dd`.
 
