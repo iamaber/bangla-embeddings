@@ -1,7 +1,4 @@
-"""Linearly interpolate two student checkpoints that share one architecture and tokenizer.
-
-``--alpha`` is the weight of ``--second``: 0 returns ``--first``, 1 returns ``--second``.
-"""
+"""Linearly interpolate two student checkpoints sharing one architecture and tokenizer."""
 
 from __future__ import annotations
 
@@ -11,9 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.common import write_manifest  # noqa: E402
 from scripts.train_teacher import STUDENT_TOKENIZER_FILES, checkpoint_file_hashes  # noqa: E402
 
@@ -28,7 +23,11 @@ def interpolate(first: dict, second: dict, alpha: float) -> dict:
         right = second[name]
         if left.shape != right.shape or left.dtype != right.dtype:
             raise ValueError(f"tensor {name} differs in shape or dtype")
-        merged[name] = left if not left.is_floating_point() else left.lerp(right, alpha)
+        merged[name] = (
+            left
+            if not left.is_floating_point()
+            else left.float().lerp(right.float(), alpha).to(left.dtype)
+        )
     return merged
 
 
