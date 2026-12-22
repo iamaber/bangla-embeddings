@@ -12,8 +12,16 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.build_distill_corpus import _digest  # noqa: E402
-from scripts.check_leakage import canonicalize, load_eval_index_with_wands  # noqa: E402
+from scripts.check_leakage import (  # noqa: E402
+    canonicalize,
+    load_eval_index_with_wands,
+)
+from scripts.check_leakage import (  # noqa: E402
+    load_wands_exact as load_wands_exact,
+)
+from scripts.check_leakage import (  # noqa: E402
+    text_digest as _digest,
+)
 from scripts.common import (  # noqa: E402
     DATA_DIR,
     DATA_SOURCES,
@@ -51,16 +59,6 @@ def near_wands(tokens: frozenset[str], wands: Iterable[frozenset[str]]) -> bool:
         tokens == other or len(tokens & other) >= WANDS_JACCARD * len(tokens | other)
         for other in wands
     )
-
-
-def load_wands_exact(sources_dir: Path) -> set[bytes]:
-    wands_dir = sources_dir / "wands-en"
-    return {
-        _digest(str(row["text"]))
-        for fn in ("documents.jsonl", "queries.jsonl")
-        if (wands_dir / fn).is_file()
-        for row in iter_jsonl(wands_dir / fn)
-    }
 
 
 def load_esci_source(

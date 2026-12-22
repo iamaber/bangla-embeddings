@@ -104,6 +104,86 @@ def _dedup_negs(texts: list[str], seen: set[str], limit: int = 4) -> list[str]:
     return out
 
 
+def _load_wands_partition(
+    wdir: Path,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    set[str],
+    set[str],
+]:
+    wqueries, wmap = _load(wdir / "queries.jsonl")
+    wdocs, docmap = _load(wdir / "documents.jsonl")
+    wrels = list(iter_jsonl(wdir / "qrels.jsonl"))
+    wids, pairs_seen = set(wmap), set()
+    for rel in wrels:
+        key = (str(rel.get("query_id", "")), str(rel.get("document_id", "")))
+        if (
+            key[0] not in wids
+            or key[1] not in docmap
+            or type(rel.get("grade")) is not int
+            or key in pairs_seen
+        ):
+            raise ValueError(f"wands-en: invalid, duplicate, or dangling qrel {key}")
+        pairs_seen.add(key)
+    eval_ids = set(hash_order(wids)[: len(wids) // 5])
+    train_ids = wids - eval_ids
+    for r in wdocs:
+        _text(r, "text", wdir / "documents.jsonl")
+    return wqueries, wmap, wdocs, docmap, wrels, train_ids, eval_ids
+
+
+def build_wands_eval_split(
+    sources_dir: Path = DATA_SOURCES, output_dir: Path = DATA_DIR / "prepared"
+) -> dict[str, Any]:
+    """Write only wands_split/{wands_train,wands_eval} without requiring training corpora."""
+    sources_dir, output_dir = sources_dir.resolve(), output_dir.resolve()
+    if output_dir == sources_dir or output_dir.is_relative_to(sources_dir):
+        raise ValueError("output_dir must be outside sources_dir")
+    wdir = _source(sources_dir, "wands-en")
+    if not wdir.is_dir():
+        raise FileNotFoundError(f"Missing required staged source: wands-en ({wdir})")
+    if not (wdir / "manifest.json").is_file():
+        raise FileNotFoundError(f"Missing staged manifest: {wdir / 'manifest.json'}")
+    wqueries, wmap, _, _, wrels, train_ids, eval_ids = _load_wands_partition(wdir)
+    for r in wqueries:
+        _text(r, "text", wdir / "queries.jsonl")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".wands-split-", dir=output_dir.parent))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files: dict[str, Any] = {}
+    try:
+        for split, ids in (("wands_train", train_ids), ("wands_eval", eval_ids)):
+            files[f"wands_split/{split}/queries.jsonl"] = write_jsonl(
+                staged / "wands_split" / split / "queries.jsonl",
+                [r for r in wqueries if r["id"] in ids],
+            )
+            files[f"wands_split/{split}/qrels.jsonl"] = write_jsonl(
+                staged / "wands_split" / split / "qrels.jsonl",
+                [r for r in wrels if r["query_id"] in ids],
+            )
+        for path in sorted(p for p in staged.rglob("*") if p.is_file()):
+            target = output_dir / path.relative_to(staged)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(target)
+        return {
+            "wands_split": {
+                "rule": "ascending SHA-256 of UTF-8 query IDs; first floor(n/5) are eval",
+                "queries": len(wmap),
+                "train_queries": len(train_ids),
+                "eval_queries": len(eval_ids),
+                "train_qrels": sum(r["query_id"] in train_ids for r in wrels),
+                "eval_qrels": sum(r["query_id"] in eval_ids for r in wrels),
+            },
+            "files": files,
+        }
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
 def build_training_splits(
     sources_dir: Path = DATA_SOURCES,
     output_dir: Path = DATA_DIR / "prepared",
@@ -126,25 +206,9 @@ def build_training_splits(
         manifests[n] = read_json(m)
 
     wdir = paths["wands-en"]
-    wqueries, wmap = _load(wdir / "queries.jsonl")
-    wdocs, docmap = _load(wdir / "documents.jsonl")
-    wrels = list(iter_jsonl(wdir / "qrels.jsonl"))
-    wids, pairs_seen = set(wmap), set()
-    for rel in wrels:
-        key = (str(rel.get("query_id", "")), str(rel.get("document_id", "")))
-        if (
-            key[0] not in wids
-            or key[1] not in docmap
-            or type(rel.get("grade")) is not int
-            or key in pairs_seen
-        ):
-            raise ValueError(f"wands-en: invalid, duplicate, or dangling qrel {key}")
-        pairs_seen.add(key)
-    eval_ids = set(hash_order(wids)[: len(wids) // 5])
-    train_ids = wids - eval_ids
+    wqueries, wmap, wdocs, docmap, wrels, train_ids, eval_ids = _load_wands_partition(wdir)
+    wids = set(wmap)
     wmap_text = {q: _text(r, "text", wdir / "queries.jsonl") for q, r in wmap.items()}
-    for r in wdocs:
-        _text(r, "text", wdir / "documents.jsonl")
 
     index = build_eval_index(sources_dir=sources_dir, require_complete=True)
     index_wands_holdout(index, (r for r in wqueries if r["id"] in eval_ids), wrels, wdocs)
@@ -555,10 +619,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sources-dir", type=Path, default=DATA_SOURCES)
     parser.add_argument("--output-dir", type=Path, default=DATA_DIR / "prepared")
     parser.add_argument("--wands-max-pos-per-query", type=int, default=8)
+    parser.add_argument(
+        "--wands-eval-only",
+        action="store_true",
+        help="only write wands_split/{wands_train,wands_eval} from data/sources/wands-en",
+    )
     args = parser.parse_args(argv)
     try:
-        result = build_training_splits(
-            args.sources_dir, args.output_dir, args.wands_max_pos_per_query
+        result = (
+            build_wands_eval_split(args.sources_dir, args.output_dir)
+            if args.wands_eval_only
+            else build_training_splits(
+                args.sources_dir, args.output_dir, args.wands_max_pos_per_query
+            )
         )
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         parser.exit(1, f"{exc}\n")

@@ -12,7 +12,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.check_leakage import EvalDenyIndex, load_eval_index_with_wands  # noqa: E402
+from scripts.check_leakage import (  # noqa: E402
+    EvalDenyIndex,
+    load_eval_index_with_wands,
+    load_wands_exact,
+    text_digest,
+)
 from scripts.common import (  # noqa: E402
     DATA_DIR,
     DATA_SOURCES,
@@ -31,9 +36,20 @@ INPUTS = {
 
 
 def clean_rows(
-    path: Path, kind: str, index: EvalDenyIndex, removed: Counter[str]
+    path: Path,
+    kind: str,
+    index: EvalDenyIndex,
+    removed: Counter[str],
+    *,
+    wands_exact: set[bytes] | None = None,
 ) -> Iterator[dict[str, Any]]:
     _, keys = INPUTS[kind]
+
+    def _blocked(text: str) -> bool:
+        return (bool(wands_exact) and text_digest(text) in wands_exact) or (
+            index.match(text) is not None
+        )
+
     for row in iter_jsonl(path):
         article_id = row.get("article_id")
         if article_id is not None:
@@ -42,12 +58,12 @@ def clean_rows(
             if article_id.strip().partition("#")[0] in index.held_out_articles:
                 removed["rows"] += 1
                 continue
-        if any(index.match(row[key]) is not None for key in keys):
+        if any(_blocked(row[key]) for key in keys):
             removed["rows"] += 1
             continue
         if kind == "contrastive":
             negatives = row["negatives"]
-            kept_idx = [i for i, text in enumerate(negatives) if index.match(text) is None]
+            kept_idx = [i for i, text in enumerate(negatives) if not _blocked(text)]
             removed["negatives"] += len(negatives) - len(kept_idx)
             row["negatives"] = [negatives[i] for i in kept_idx]
             for aligned in ("grades", "teacher_neg_scores"):
@@ -58,14 +74,23 @@ def clean_rows(
 
 
 def sanitize(
-    inputs: dict[str, Path], index: EvalDenyIndex, output_dir: Path | None
+    inputs: dict[str, Path],
+    index: EvalDenyIndex,
+    output_dir: Path | None,
+    *,
+    wands_exact: set[bytes] | None = None,
 ) -> dict[str, Any]:
     def scan(destination: Path | None) -> dict[str, Any]:
-        manifest: dict[str, Any] = {"eval_items": len(index.items), "inputs": {}, "files": {}}
+        manifest: dict[str, Any] = {
+            "eval_items": len(index.items),
+            "wands_exact_items": len(wands_exact) if wands_exact else 0,
+            "inputs": {},
+            "files": {},
+        }
         for kind, path in inputs.items():
             name, _ = INPUTS[kind]
             removed: Counter[str] = Counter()
-            kept = clean_rows(path, kind, index, removed)
+            kept = clean_rows(path, kind, index, removed, wands_exact=wands_exact)
             result = (
                 {"records": sum(1 for _ in kept)}
                 if destination is None
@@ -95,6 +120,7 @@ def sanitize(
         manifest = scan(staged)
         if any(file["records"] == 0 for file in manifest["files"].values()):
             raise ValueError("refusing to publish an empty training input")
+        staged.chmod(0o755)
         write_manifest(staged / "manifest.json", manifest)
         staged.rename(output_dir)
     return manifest
@@ -116,7 +142,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         index = load_eval_index_with_wands(args.sources_dir, args.wands_eval_queries)
-        result = sanitize({kind: getattr(args, kind) for kind in INPUTS}, index, args.output_dir)
+        wands_exact = load_wands_exact(args.sources_dir)
+        result = sanitize(
+            {kind: getattr(args, kind) for kind in INPUTS},
+            index,
+            args.output_dir,
+            wands_exact=wands_exact,
+        )
     except (OSError, KeyError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return int(

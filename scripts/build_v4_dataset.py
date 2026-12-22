@@ -76,9 +76,16 @@ def _strip_wands_negs(row: dict[str, Any], wands: set[bytes]) -> tuple[dict[str,
     negs = row.get("negatives")
     if not wands or not negs:
         return row, 0
-    kept = [n for n in negs if _digest(str(n)) not in wands]
-    removed = len(negs) - len(kept)
-    return ({**row, "negatives": kept}, removed) if removed else (row, 0)
+    kept_idx = [i for i, n in enumerate(negs) if _digest(str(n)) not in wands]
+    removed = len(negs) - len(kept_idx)
+    if not removed:
+        return row, 0
+    out = {**row, "negatives": [negs[i] for i in kept_idx]}
+    for aligned in ("grades", "teacher_neg_scores"):
+        vals = row.get(aligned)
+        if isinstance(vals, list) and len(vals) == len(negs):
+            out[aligned] = [vals[i] for i in kept_idx]
+    return out, removed
 
 
 def _take_top(pool: list[tuple[Any, ...]], limit: int, add_fn: Any) -> int:

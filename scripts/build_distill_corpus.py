@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 import sys
@@ -18,8 +17,10 @@ if str(ROOT) not in sys.path:
 
 from scripts.check_leakage import (  # noqa: E402
     EvalDenyIndex,
-    canonicalize,
     load_eval_index_with_wands,
+)
+from scripts.check_leakage import (  # noqa: E402
+    text_digest as _digest,
 )
 from scripts.common import (  # noqa: E402
     DATA_DIR,
@@ -40,10 +41,6 @@ DEFAULT_OUTPUT = DATA_DIR / "prepared" / "hillclimb-modal-03"
 DEFAULT_LABEL = "miracl-bn-corpus"
 MIN_CHARS, MAX_CHARS = 40, 1500
 TEXT_FIELDS = ("text", "source_text", "target_text", "query", "positive")
-
-
-def _digest(text: str) -> bytes:
-    return hashlib.blake2b(canonicalize(text).encode("utf-8"), digest_size=16).digest()
 
 
 def verify_zero_leakage(staged: Path, index: EvalDenyIndex, label: str) -> None:
@@ -255,6 +252,7 @@ def build_distill_corpus(
             "retained_sources": dict(sorted(sources.items())),
             "sha256": sha256_file(staged / DISTILL),
         }
+        verify_zero_leakage(staged, index, label)
         staged.chmod(0o755)
         write_manifest(staged / "manifest.json", manifest)
         verify_prepared(staged, root)

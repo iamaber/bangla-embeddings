@@ -133,6 +133,14 @@ def test_tydi_and_swim_build_rows_enforce_article_title_and_raw_body_guards(tmp_
             "passages": ["separate paragraph from the held article"],
         },
         {
+            "id": "t-dup",
+            "query": "পুরনো প্রশ্ন কোথায়?",
+            "title": "পরিষ্কার",
+            "url": "u2b",
+            "passage_annotations": [0],
+            "passages": [_passage(5)],
+        },
+        {
             "id": "t-ok",
             "query": "নতুন প্রশ্ন দুই?",
             "title": "পরিষ্কার",
@@ -141,8 +149,9 @@ def test_tydi_and_swim_build_rows_enforce_article_title_and_raw_body_guards(tmp_
             "passages": [_passage(2)],
         },
     ]
-    t_rows, _ = tydi.build_rows(tydi_items, existing=[existing], sources_dir=sources)
+    t_rows, t_stats = tydi.build_rows(tydi_items, existing=[existing], sources_dir=sources)
     assert [r["id"] for r in t_rows] == ["tydiqa-bn-train:t-ok"]
+    assert t_stats["existing_query_overlap_by_source"] == {"s": 1}
 
     swim_pairs = [
         {
@@ -160,6 +169,13 @@ def test_tydi_and_swim_build_rows_enforce_article_title_and_raw_body_guards(tmp_
             "text": "separate paragraph from the held article",
         },
         {
+            "id": "bengali_902#0",
+            "article_id": "902",
+            "title": "সঠিক",
+            "query": "পুরনো প্রশ্ন কোথায়?",
+            "text": _passage(6),
+        },
+        {
             "id": "bengali_901#0",
             "article_id": "901",
             "title": "সঠিক",
@@ -167,7 +183,10 @@ def test_tydi_and_swim_build_rows_enforce_article_title_and_raw_body_guards(tmp_
             "text": _passage(4),
         },
     ]
-    s_rows, _, _ = swim.build_rows(
+    s_rows, s_stats, _ = swim.build_rows(
         swim_pairs, existing=existing, sources_dir=sources, seed=0, sample=10
     )
     assert [r["id"] for r in s_rows] == ["swim-ir-bn:bengali_901#0"]
+    assert (
+        s_stats["after_eval_deny_positive"] == 2 and s_stats["after_existing_train_query"] == 1
+    )

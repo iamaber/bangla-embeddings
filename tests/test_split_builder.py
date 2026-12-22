@@ -445,6 +445,79 @@ def test_sanitize_prepared_training_rows_and_negatives(tmp_path: Path) -> None:
     assert manifest["files"]["contrastive_train.jsonl"]["sha256"] == sha256_file(
         out / "contrastive_train.jsonl"
     )
+    assert (out.stat().st_mode & 0o777) == 0o755
+
+    # Verify CLI --check (dirty vs clean) and full-catalog WANDS exclusion.
+    wands_eval_q = tmp_path / "wands_eval_q.jsonl"
+    write_jsonl(wands_eval_q, [{"id": "wq-0", "text": "search item number 0"}])
+    # product listing number 5 belongs to wands-en train catalog (not eval-only).
+    dirty_cli = {
+        k: tmp_path / f"cli_{k}.jsonl" for k in ("distill", "parallel", "anchors", "contrastive")
+    }
+    write_jsonl(
+        dirty_cli["distill"],
+        [
+            {"id": "w-cat", "text": "product listing number 5"},
+            {"id": "ok", "text": "clean training passage"},
+        ],
+    )
+    write_jsonl(
+        dirty_cli["parallel"], [{"id": "ok", "source_text": "clean", "target_text": "পরিষ্কার"}]
+    )
+    write_jsonl(dirty_cli["anchors"], [anchor])
+    write_jsonl(
+        dirty_cli["contrastive"],
+        [contrast | {"negatives": ["product listing number 5", "clean negative"]}],
+    )
+    cli_base = cli_args(
+        sources_dir=sources,
+        wands_eval_queries=wands_eval_q,
+        distill=dirty_cli["distill"],
+        parallel=dirty_cli["parallel"],
+        anchors=dirty_cli["anchors"],
+        contrastive=dirty_cli["contrastive"],
+    )
+    assert sanitize_main([*cli_base, "--check"]) == 1
+    cli_out = tmp_path / "cleaned_cli"
+    assert sanitize_main([*cli_base, "--output-dir", str(cli_out)]) == 0
+    assert (cli_out.stat().st_mode & 0o777) == 0o755
+    assert [r["id"] for r in read_jsonl(cli_out / "distill_corpus.jsonl")] == ["ok"]
+    assert read_jsonl(cli_out / "contrastive_train.jsonl")[0]["negatives"] == ["clean negative"]
+    assert (
+        sanitize_main(
+            cli_args(
+                sources_dir=sources,
+                wands_eval_queries=wands_eval_q,
+                distill=cli_out / "distill_corpus.jsonl",
+                parallel=cli_out / "parallel_distill.jsonl",
+                anchors=cli_out / "teacher_anchors.jsonl",
+                contrastive=cli_out / "contrastive_train.jsonl",
+                check=True,
+            )
+        )
+        == 0
+    )
+
+    # Verify standalone --wands-eval-only works when only wands-en is staged.
+    from scripts.build_training_splits import main as splits_main
+
+    only_wands = tmp_path / "only-wands-sources"
+    stage_retrieval(
+        only_wands / "wands-en",
+        queries=[(f"wq-{i}", f"search item number {i}") for i in range(10)],
+        docs=[(f"wp-{i}", f"product listing number {i}") for i in range(10)],
+        qrels=[(f"wq-{i}", f"wp-{i}", 2) for i in range(10)],
+        license_name="CC0-1.0",
+    )
+    wands_only_out = tmp_path / "wands-only-prepared"
+    assert (
+        splits_main(
+            cli_args(sources_dir=only_wands, output_dir=wands_only_out, wands_eval_only=True)
+        )
+        == 0
+    )
+    assert len(read_jsonl(wands_only_out / "wands_split/wands_eval/queries.jsonl")) == 2
+    assert not (wands_only_out / "distill_corpus.jsonl").exists()
 
 
 @pytest.mark.parametrize(

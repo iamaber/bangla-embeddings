@@ -70,7 +70,10 @@ def _setup_v5(
         parent_rows,
         {"s": wands_ref, **(extra_licenses or {})},
         allowed_licenses=["Apache-2.0", "MIT"],
-        extra={"wands_eval_corpus_exclusion": {"wands_fully_held_out": True}},
+        extra={
+            "wands_eval_corpus_exclusion": {"wands_fully_held_out": True},
+            "excluded": {"stale_v4_counter": 9},
+        },
     )
     return sources, parent, parent_rows
 
@@ -162,7 +165,15 @@ def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path
             for q, pos in (("1", "p-stool"), ("2", "p-stool"), ("3", "p-stool"), ("4", "p-clean"))
             for d, lbl, g in ((pos, "E", 3), ("p-neg", "I", 0))
         ],
-        extra_distill=[{"id": "d-leaked", "text": leaked_text, "source": "leaked-parent"}],
+        extra_distill=[
+            {"id": "d-leaked", "text": leaked_text, "source": "leaked-parent"},
+            {
+                "id": "d-wands-doc",
+                "text": "Title: oak dining table | Category: Dining",
+                "source": "s",
+            },
+            {"id": "d-wands-src", "text": "unrelated parent row", "source": "wands_train"},
+        ],
         extra_licenses={
             "leaked-parent": wands_ref,
             "wands_train": wands_ref,
@@ -204,3 +215,8 @@ def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path
         manifest["esci_en"]["wands_query_jaccard_set_size"],
         set(manifest["source_licenses"]),
     ) == (0.6, 1, {"s", "esci-en"})
+    assert "excluded" not in manifest
+    assert all(
+        r["id"] not in {"d-leaked", "d-wands-doc", "d-wands-src"}
+        for r in read_jsonl(output / "distill_corpus.jsonl")
+    )

@@ -141,3 +141,21 @@ def test_expansion_is_deterministic_and_refuses_shortfall(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="only 6 clean passages"):
         _build(sources, parent, tmp_path / "prepared" / "c", passages=len(CLEAN) + 1)
     assert not (tmp_path / "prepared" / "c").exists()
+
+    # Stale parent containing an eval leak must fail verify_zero_leakage before rename.
+    leaky_parent = make_prepared_parent(
+        tmp_path / "prepared" / "leaky-parent",
+        {
+            "distill": [{"id": "d1", "text": QUERY, "source": "seed"}],
+            "parallel": [
+                {"id": "p1", "source_text": "nodi", "target_text": "নদী", "source": "seed"}
+            ],
+            "anchors": [{"id": "a1", "text": "salon chair", "source": "seed"}],
+            "contrastive": [c_row("c1", "boat", "harbour", ["mill"], source="seed")],
+        },
+        {"seed": manifest_entry(sources / "seed-src" / "manifest.json", "CC0-1.0")},
+        allowed_licenses=["Apache-2.0", "CC0-1.0"],
+    )
+    with pytest.raises(ValueError, match="zero-leakage"):
+        _build(sources, leaky_parent, tmp_path / "prepared" / "d", passages=1)
+    assert not (tmp_path / "prepared" / "d").exists()

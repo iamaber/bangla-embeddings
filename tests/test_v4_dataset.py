@@ -128,6 +128,8 @@ def _build_fixture(
                     f"পদ্মা সেতু | {PADMA_TXT}",
                     [WANDS_DOC, "a brass floor lamp"],
                     source="miracl-bn-train",
+                    grades=[0, 2],
+                    teacher_neg_scores=[-1.0, 2.5],
                 ),
             ],
         },
@@ -274,6 +276,8 @@ def test_v4_excludes_wands_held_articles_and_duplicates(v4: SimpleNamespace) -> 
     by_id = {r["id"]: r for r in v4.contrastive}
     assert (
         by_id["c-miracl"]["negatives"] == ["a brass floor lamp"]
+        and by_id["c-miracl"]["grades"] == [2]
+        and by_id["c-miracl"]["teacher_neg_scores"] == [2.5]
         and "mrtydi-bn-train:bn-1:native:0" not in by_id
     )
     assert v4.manifest["excluded"]["contrastive_dup_mrtydi-bn-train"] == 1

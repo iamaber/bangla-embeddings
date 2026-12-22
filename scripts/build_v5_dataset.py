@@ -28,6 +28,7 @@ from scripts.build_esci_graded import (  # noqa: E402
     token_set,
     wands_query_tokens,
 )
+from scripts.build_v4_dataset import WANDS_SOURCES  # noqa: E402
 from scripts.check_leakage import EvalDenyIndex, load_eval_index_with_wands  # noqa: E402
 from scripts.common import (  # noqa: E402
     DATA_DIR,
@@ -196,7 +197,13 @@ def build_v5_dataset(
     parent_removed: dict[str, dict[str, int]] = {}
     for kind, fname in names.items():
         rem: Counter[str] = Counter()
-        datasets[kind] = [*clean_rows(parent / fname, kind, index, rem), *new_rows[fname]]
+        kept_parent = []
+        for row in clean_rows(parent / fname, kind, index, rem, wands_exact=wands):
+            if row.get("source") in WANDS_SOURCES:
+                rem["rows"] += 1
+                continue
+            kept_parent.append(row)
+        datasets[kind] = [*kept_parent, *new_rows[fname]]
         parent_removed[fname] = {"rows": rem["rows"], "negatives": rem["negatives"]}
 
     def _fresh_dirty(text: str, is_q: bool) -> bool:
@@ -233,7 +240,7 @@ def build_v5_dataset(
             },
         }
         return {
-            **parent_manifest,
+            **{k: v for k, v in parent_manifest.items() if k != "excluded"},
             "eval_items": len(index.items),
             "held_out_miracl_articles": len(index.held_out_articles),
             "parent": {

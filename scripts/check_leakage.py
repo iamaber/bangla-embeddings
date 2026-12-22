@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 import unicodedata
@@ -40,6 +41,20 @@ def canonicalize(text: str | None) -> str:
         return ""
     norm = unicodedata.normalize("NFC", text.replace("\u200c", "").replace("\u200d", "")).casefold()
     return " ".join(PUNCT_OR_SYMBOL_RE.sub(" ", norm).split())
+
+
+def text_digest(text: str) -> bytes:
+    return hashlib.blake2b(canonicalize(text).encode("utf-8"), digest_size=16).digest()
+
+
+def load_wands_exact(sources_dir: Path) -> set[bytes]:
+    wands_dir = sources_dir / "wands-en"
+    return {
+        text_digest(str(row["text"]))
+        for fn in ("documents.jsonl", "queries.jsonl")
+        if (wands_dir / fn).is_file()
+        for row in iter_jsonl_or_gz(wands_dir / fn)
+    }
 
 
 def _fold_bengali_vowel_length(canonical_text: str) -> str:
