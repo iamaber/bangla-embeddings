@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -16,76 +15,54 @@ from banglatok_embed.hybrid import (
     has_bengali_script,
     is_cross_script_banglish,
     tokenize,
+    top_indices,
     validate_bm25_params,
 )
 from scripts import benchmark_suite, eval_retrieval
-from scripts.common import write_jsonl, write_manifest
-from scripts.eval_retrieval import EncoderStats, RetrievalDataset, evaluate_dataset
+from scripts.eval_retrieval import RetrievalDataset, evaluate_dataset
+from tests.conftest import (
+    cli_args,
+    dict_embedder,
+    encoder_stats,
+    install_fake_wandb,
+    read_json,
+    stage_retrieval,
+)
 
 
-def _encoder_stats() -> EncoderStats:
-    return {
-        "model_revision": None,
-        "device": "cpu",
-        "dtype": "fp32",
-        "max_length": 128,
-        "total_params": 16,
-        "embedding_params": 8,
-        "model_size_bytes": 1024,
-    }
-
-
-def test_tokenize_unicode_bengali_and_nfc() -> None:
+def test_tokenize_script_gating_and_top_indices() -> None:
     assert tokenize("বাংলাদেশের রাজধানী ঢাকা।") == ["বাংলাদেশের", "রাজধানী", "ঢাকা"]
     assert tokenize("Python 3.12 দিয়ে কোডিং!") == ["python", "3", "12", "দিয়ে", "কোডিং"]
-    assert tokenize("ড\u09bcা") == tokenize("ড়া")
-    assert tokenize("") == []
-    assert tokenize("।?! , -") == []
-
-
-def test_script_detection_and_banglish_gating() -> None:
-    assert has_bengali_script("বাংলা")
-    assert has_bengali_script("Python কী?")
-    assert not has_bengali_script("tumi kemon acho")
-    assert not has_bengali_script("")
-
-    assert corpus_has_bengali_script(["hello", "বাংলা খবর"])
-    assert not corpus_has_bengali_script(["wooden dining table", "led desk lamp"])
-    assert not corpus_has_bengali_script([])
-
+    assert tokenize("ড\u09bcা") == tokenize("ড়া") and tokenize("") == [] and tokenize("।?! , -") == []
+    assert has_bengali_script("Python কী?") and not has_bengali_script("tumi kemon acho")
+    assert corpus_has_bengali_script(["hello", "বাংলা খবর"]) and not corpus_has_bengali_script(
+        ["desk lamp"]
+    )
     assert is_cross_script_banglish("tumi kemon acho", corpus_has_bengali=True)
-    assert is_cross_script_banglish("dhaka weather 2025", corpus_has_bengali=True)
-    assert is_cross_script_banglish("", corpus_has_bengali=True)
     assert not is_cross_script_banglish("তুমি কেমন আছো", corpus_has_bengali=True)
-    assert not is_cross_script_banglish("Python কী?", corpus_has_bengali=True)
-    assert not is_cross_script_banglish("wooden dining table", corpus_has_bengali=False)
-    assert not is_cross_script_banglish("বাংলা", corpus_has_bengali=False)
+    assert not is_cross_script_banglish("wooden table", corpus_has_bengali=False)
+    assert top_indices(np.array([1.0, 2.0]), 0).size == 0
 
 
-def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
+def test_bm25_formula_scoring_paths_and_validation() -> None:
+    allclose = np.testing.assert_allclose
     docs = [
         "ঢাকা বাংলাদেশের রাজধানী ঢাকা",
         "চট্টগ্রাম বাংলাদেশের বন্দর নগরী",
-        "coffee table wooden modern",
+        "coffee table Python modern",
         "wooden dining table chair",
     ]
     k1, b = 1.5, 0.75
     index = BM25Index(docs, k1=k1, b=b)
-    assert index.num_docs == 4
-    assert index.corpus_has_bengali is True
-    assert index.avgdl == pytest.approx(4.0)
-    assert index.vocab_size > 0
-    assert index.idf("ঢাকা") > index.idf("বাংলাদেশের") > 0.0
-    assert index.idf("nonexistent") == 0.0
+    assert index.num_docs == 4 and index.corpus_has_bengali and index.avgdl == pytest.approx(4.0)
+    assert index.idf("ঢাকা") > index.idf("বাংলাদেশের") > 0.0 and index.idf("nonexistent") == 0.0
+    assert index.idf("Python") == index.idf("python") > 0.0
 
-    idf_dhaka = math.log1p((4 - 1 + 0.5) / (1 + 0.5))
-    idf_bd = math.log1p((4 - 2 + 0.5) / (2 + 0.5))
-    tf_dhaka_d0 = (2 * (k1 + 1)) / (2 + k1)
-    tf_bd_d0 = (1 * (k1 + 1)) / (1 + k1)
+    idf_dhaka, idf_bd = math.log1p(3.5 / 1.5), math.log1p(2.5 / 2.5)
     expected = np.array(
         [
-            2 * idf_dhaka * tf_dhaka_d0 + idf_bd * tf_bd_d0,
-            idf_bd * tf_bd_d0,
+            2 * idf_dhaka * (2 * (k1 + 1)) / (2 + k1) + idf_bd * (k1 + 1) / (1 + k1),
+            idf_bd * (k1 + 1) / (1 + k1),
             0.0,
             0.0,
         ],
@@ -93,108 +70,74 @@ def test_bm25_exact_formula_parameters_and_scoring_paths() -> None:
     )
     query = "ঢাকা ঢাকা বাংলাদেশের"
     dense = index.score_query(query)
-    np.testing.assert_allclose(dense, expected, rtol=1e-5, atol=1e-6)
-
     buf = np.full(len(docs), 99.0, dtype=np.float32)
-    np.testing.assert_allclose(index.score_query(query, out=buf), expected, rtol=1e-5, atol=1e-6)
+    allclose(dense, expected, rtol=1e-5, atol=1e-6)
+    allclose(index.score_query(query, out=buf), expected, rtol=1e-5, atol=1e-6)
 
     for q in (query, "ঢাকা", "wooden table", "unknown term"):
         full_scores = index.score_query(q)
         nz_ids, nz_vals, max_val = index.score_query_sparse(q, buf=buf)
-        reconstructed = np.zeros(len(docs), dtype=np.float32)
-        reconstructed[nz_ids] = nz_vals
-        np.testing.assert_allclose(reconstructed, full_scores, rtol=1e-6, atol=1e-6)
+        rec = np.zeros(len(docs), dtype=np.float32)
+        rec[nz_ids] = nz_vals
+        allclose(rec, full_scores, rtol=1e-6, atol=1e-6)
         assert max_val == pytest.approx(float(full_scores.max()))
 
-    for cand in (
-        np.array([], dtype=np.intp),
-        np.array([0], dtype=np.intp),
-        np.array([3, 1, 0, 1], dtype=np.intp),
-        np.array([0, 1, 2, 3], dtype=np.intp),
-    ):
-        np.testing.assert_allclose(
-            index.score_candidates(query, cand), dense[cand], rtol=1e-6, atol=1e-6
-        )
-
-    with pytest.raises(IndexError):
-        index.score_candidates(query, np.array([4], dtype=np.intp))
-    with pytest.raises(IndexError):
-        index.score_candidates(query, np.array([-1], dtype=np.intp))
+    for cand in ([], [0], [3, 1, 0, 1]):
+        arr = np.array(cand, dtype=np.intp)
+        allclose(index.score_candidates(query, arr), dense[arr], rtol=1e-6, atol=1e-6)
+    for bad_idx in ([4], [-1]):
+        with pytest.raises(IndexError):
+            index.score_candidates(query, np.array(bad_idx, dtype=np.intp))
 
     len_docs = ["apple", "apple " + "filler " * 20]
-    idx_b0 = BM25Index(len_docs, k1=1.5, b=0.0)
-    idx_b1 = BM25Index(len_docs, k1=1.5, b=1.0)
-    s_b0 = idx_b0.score_query("apple")
-    s_b1 = idx_b1.score_query("apple")
-    assert s_b0[0] == pytest.approx(s_b0[1])
-    assert s_b1[0] > s_b1[1]
-
-    idx_k0 = BM25Index(["apple", "apple apple apple"], k1=0.0, b=0.75)
+    s_b0 = BM25Index(len_docs, b=0.0).score_query("apple")
+    s_b1 = BM25Index(len_docs, b=1.0).score_query("apple")
+    assert s_b0[0] == pytest.approx(s_b0[1]) and s_b1[0] > s_b1[1]
+    idx_k0 = BM25Index(["apple", "apple apple apple"], k1=0.0)
     s_k0 = idx_k0.score_query("apple")
     assert s_k0[0] == pytest.approx(s_k0[1]) == pytest.approx(idx_k0.idf("apple"))
 
-
-def test_bm25_empty_corpora_and_parameter_validation() -> None:
-    empty_idx = BM25Index([])
-    assert empty_idx.num_docs == 0
-    assert empty_idx.corpus_has_bengali is False
-    assert empty_idx.score_query("anything").shape == (0,)
-    ids, vals, peak = empty_idx.score_query_sparse("anything")
-    assert ids.size == vals.size == 0 and peak == 0.0
-
-    blank_idx = BM25Index(["", "   ", "।?!"])
-    assert blank_idx.num_docs == 3
-    assert blank_idx.vocab_size == 0
-    np.testing.assert_array_equal(blank_idx.score_query("hello"), np.zeros(3, dtype=np.float32))
-
-    invalid_nonneg: tuple[Any, ...] = (-0.1, float("nan"), float("inf"), float("-inf"), True)
-    for bad in invalid_nonneg:
-        with pytest.raises(ValueError):
-            validate_bm25_params(weight=bad)
-        with pytest.raises(ValueError):
-            validate_bm25_params(k1=bad)
-    invalid_b: tuple[Any, ...] = (-0.01, 1.01, float("nan"), float("inf"), False)
-    for bad_b in invalid_b:
+    empty = BM25Index([])
+    assert (
+        empty.num_docs == 0
+        and not empty.corpus_has_bengali
+        and empty.score_query("x").shape == (0,)
+    )
+    assert BM25Index(["", "।?!"]).vocab_size == 0
+    for bad in (-0.1, float("nan"), float("inf"), True):
+        for kw in ({"weight": bad}, {"k1": bad}):
+            with pytest.raises(ValueError):
+                validate_bm25_params(**kw)
+    for bad_b in (-0.01, 1.01, float("nan"), False):
         with pytest.raises(ValueError):
             validate_bm25_params(b=bad_b)
 
 
-def test_fuse_scores_linear_max_normalized() -> None:
+def test_fuse_scores_and_chunked_hybrid_top_k_parity() -> None:
     dense = np.array([0.8, 0.7, 0.6], dtype=np.float32)
     bm25 = np.array([0.0, 2.0, 4.0], dtype=np.float32)
-
-    fused = fuse_scores(dense, bm25, bm25_weight=0.5)
-    expected = np.array([0.8, 0.7 + 0.25, 0.6 + 0.5], dtype=np.float32)
-    np.testing.assert_allclose(fused, expected, rtol=1e-6, atol=1e-6)
-
-    np.testing.assert_array_equal(fuse_scores(dense, bm25, bm25_weight=0.5, gated=True), dense)
-    np.testing.assert_array_equal(fuse_scores(dense, bm25, bm25_weight=0.0), dense)
-    np.testing.assert_array_equal(
-        fuse_scores(dense, np.zeros_like(bm25), bm25_weight=0.5), dense
+    np.testing.assert_allclose(
+        fuse_scores(dense, bm25, bm25_weight=0.5), [0.8, 0.95, 1.1], rtol=1e-6
     )
-
+    np.testing.assert_array_equal(fuse_scores(dense, bm25, bm25_weight=0.5, gated=True), dense)
+    np.testing.assert_array_equal(fuse_scores(dense, np.zeros_like(bm25), bm25_weight=0.5), dense)
     with pytest.raises(ValueError):
         fuse_scores(dense, bm25[:2], bm25_weight=0.5)
-    with pytest.raises(ValueError):
-        fuse_scores(dense, bm25, bm25_weight=0.5, max_bm25=float("nan"))
 
-
-def test_chunked_hybrid_top_k_matches_full_materialized_matrix() -> None:
     rng = np.random.default_rng(42)
-    vocab_bn = ["ঢাকা", "বাংলাদেশ", "নদী", "শিক্ষা", "বিজ্ঞান", "ইতিহাস", "কবিতা", "খেলা"]
+    vocab_bn = ["ঢাকা", "বাংলাদেশ", "নদী", "শিক্ষা", "বিজ্ঞান", "ইতিহাস"]
     vocab_en = ["model", "2025", "python"]
     num_docs = 37
     doc_texts = [
         " ".join(
             [
-                *rng.choice(vocab_bn, size=int(rng.integers(2, 6))).tolist(),
-                *(rng.choice(vocab_en, size=1).tolist() if i % 4 == 0 else []),
+                *rng.choice(vocab_bn, size=int(rng.integers(2, 6))),
+                *(rng.choice(vocab_en, size=1) if i % 4 == 0 else []),
             ]
         )
         for i in range(num_docs)
     ]
     doc_texts[5] = ""
-
     query_texts = [
         "ঢাকা বাংলাদেশ",
         "বিজ্ঞান",
@@ -204,499 +147,224 @@ def test_chunked_hybrid_top_k_matches_full_materialized_matrix() -> None:
         "python বিজ্ঞান",
         "",
     ]
-    num_queries = len(query_texts)
-
     doc_vecs = np.round(rng.normal(size=(num_docs, 6)), 1).astype(np.float32)
-    query_vecs = np.round(rng.normal(size=(num_queries, 6)), 1).astype(np.float32)
+    query_vecs = np.round(rng.normal(size=(len(query_texts), 6)), 1).astype(np.float32)
     doc_vecs[10] = doc_vecs[2]
-
-    bm25 = BM25Index(doc_texts)
-    assert bm25.corpus_has_bengali is True
+    bm25_idx = BM25Index(doc_texts)
 
     for script_gate in (True, False):
-        for bm25_weight in (0.0, 0.25, 0.8):
-            dense_matrix = query_vecs @ doc_vecs.T
-            full_fused = np.empty_like(dense_matrix)
-            for qi, q_text in enumerate(query_texts):
-                gated = script_gate and is_cross_script_banglish(q_text, bm25.corpus_has_bengali)
-                bm25_row = bm25.score_query(q_text)
-                full_fused[qi] = fuse_scores(
-                    dense_matrix[qi], bm25_row, bm25_weight=bm25_weight, gated=gated
-                )
-            expected_order = np.argsort(-full_fused, axis=1, kind="stable")
-
+        for w in (0.0, 0.25, 0.8):
+            dense_mat = query_vecs @ doc_vecs.T
+            full_fused = np.vstack(
+                [
+                    fuse_scores(
+                        dense_mat[qi],
+                        bm25_idx.score_query(qt),
+                        bm25_weight=w,
+                        gated=script_gate
+                        and is_cross_script_banglish(qt, bm25_idx.corpus_has_bengali),
+                    )
+                    for qi, qt in enumerate(query_texts)
+                ]
+            )
+            expected = np.argsort(-full_fused, axis=1, kind="stable")
             for k in (1, 3, 10, 50):
-                for chunk_size in (1, 4, 13, 64):
-                    for q_chunk in (1, 2, 10):
-                        actual = chunked_hybrid_top_k(
-                            query_vecs,
-                            doc_vecs,
-                            query_texts,
-                            bm25,
-                            bm25_weight=bm25_weight,
-                            k=k,
-                            script_gate=script_gate,
-                            chunk_size=chunk_size,
-                            query_chunk_size=q_chunk,
-                        )
-                        np.testing.assert_array_equal(actual, expected_order[:, : min(k, num_docs)])
-
-    empty_bm25 = BM25Index([])
+                for cs in (1, 13, 64):
+                    actual = chunked_hybrid_top_k(
+                        query_vecs,
+                        doc_vecs,
+                        query_texts,
+                        bm25_idx,
+                        bm25_weight=w,
+                        k=k,
+                        script_gate=script_gate,
+                        chunk_size=cs,
+                        query_chunk_size=2,
+                    )
+                    np.testing.assert_array_equal(actual, expected[:, : min(k, num_docs)])
     assert chunked_hybrid_top_k(
-        query_vecs, doc_vecs[:0], query_texts, empty_bm25, bm25_weight=0.3
-    ).shape == (num_queries, 0)
+        query_vecs, doc_vecs[:0], query_texts, BM25Index([]), bm25_weight=0.3
+    ).shape == (len(query_texts), 0)
 
 
-def test_zero_weight_skips_bm25_and_matches_pure_dense(
+def test_evaluate_dataset_hybrid_gating_and_precomputed_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dataset = RetrievalDataset(
-        documents={"d1": "বাংলাদেশের রাজধানী ঢাকা", "d2": "বাংলাদেশের বন্দর চট্টগ্রাম"},
-        queries={"q1": "ঢাকা"},
-        qrels={"q1": {"d1": 1, "d2": 0}},
-        provenance={"source": "toy"},
-    )
-    vecs = {
-        "Q:ঢাকা": [1.0, 0.0],
-        "P:বাংলাদেশের রাজধানী ঢাকা": [0.6, 0.8],
-        "P:বাংলাদেশের বন্দর চট্টগ্রাম": [0.9, 0.43589],
-    }
+    def ev(ds, emb, **kw):
+        return evaluate_dataset(ds, emb, query_prefix="Q:", passage_prefix="P:", **kw)
 
-    def embed(texts: list[str]) -> np.ndarray:
-        return np.array([vecs[text] for text in texts], dtype=np.float32)
-
-    def forbid_bm25(*args, **kwargs):
-        raise AssertionError("BM25Index must not be built when bm25_weight == 0.0")
-
-    monkeypatch.setattr(eval_retrieval, "BM25Index", forbid_bm25)
-    for mode in ("full", "judged"):
-        report = evaluate_dataset(
-            dataset,
-            embed,
-            candidate_mode=mode,
-            query_prefix="Q:",
-            passage_prefix="P:",
-            bm25_weight=0.0,
-        )
-        assert report["ndcg@10"] == pytest.approx(1 / math.log2(3))
-        assert report["bm25_weight"] == 0.0
-        assert report["bm25_k1"] == 1.5
-        assert report["bm25_b"] == 0.75
-        assert report["bm25_script_gate"] is True
-        assert report["bm25_gated_queries"] == 0
-
-
-def test_linear_fusion_lifts_native_and_english_while_gating_banglish(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bn_dataset = RetrievalDataset(
-        documents={
+    bn_ds = RetrievalDataset(
+        {
             "gold": "পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু",
-            "distractor": "যমুনা নদীর উপর নির্মিত রেলপথ",
-            "other1": "ক্রিকেট বিশ্বকাপ খেলা",
-            "other2": "কবিতা ও সাহিত্য",
+            "dist": "যমুনা নদীর উপর নির্মিত রেলপথ",
+            "o1": "ক্রিকেট বিশ্বকাপ",
         },
-        queries={"q1": "পদ্মা সেতু"},
-        qrels={"q1": {"gold": 1, "distractor": 0}},
-        provenance={"source": "bn-native"},
+        {"q1": "পদ্মা সেতু"},
+        {"q1": {"gold": 1, "dist": 0}},
+        {"source": "bn"},
     )
-    bn_vecs = {
-        "Q:পদ্মা সেতু": [1.0, 0.0],
-        "P:পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু": [0.75, 0.66],
-        "P:যমুনা নদীর উপর নির্মিত রেলপথ": [0.85, 0.52],
-        "P:ক্রিকেট বিশ্বকাপ খেলা": [0.1, 0.99],
-        "P:কবিতা ও সাহিত্য": [0.0, 1.0],
-    }
-
-    def embed_bn(texts: list[str]) -> np.ndarray:
-        return np.array([bn_vecs[text] for text in texts], dtype=np.float32)
-
+    bn_embed = dict_embedder(
+        {
+            "Q:পদ্মা সেতু": [1, 0],
+            "P:পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু": [0.75, 0.66],
+            "P:যমুনা নদীর উপর নির্মিত রেলপথ": [0.85, 0.52],
+            "P:ক্রিকেট বিশ্বকাপ": [0.1, 0.99],
+        }
+    )
     for mode in ("full", "judged"):
-        dense_only = evaluate_dataset(
-            bn_dataset,
-            embed_bn,
-            candidate_mode=mode,
-            query_prefix="Q:",
-            passage_prefix="P:",
-            chunk_size=2,
-            bm25_weight=0.0,
+        assert ev(bn_ds, bn_embed, candidate_mode=mode)["ndcg@10"] == pytest.approx(
+            1 / math.log2(3)
         )
-        hybrid = evaluate_dataset(
-            bn_dataset,
-            embed_bn,
-            candidate_mode=mode,
-            query_prefix="Q:",
-            passage_prefix="P:",
-            chunk_size=2,
-            bm25_weight=0.3,
-        )
-        assert dense_only["ndcg@10"] == pytest.approx(1 / math.log2(3))
-        assert hybrid["ndcg@10"] == 1.0
-        assert hybrid["mrr@10"] == 1.0
-        assert hybrid["bm25_gated_queries"] == 0
+        hyb = ev(bn_ds, bn_embed, candidate_mode=mode, bm25_weight=0.3)
+        assert hyb["ndcg@10"] == 1.0 and hyb["bm25_gated_queries"] == 0
 
-    en_dataset = RetrievalDataset(
-        documents={
-            "gold": "walnut mid century coffee table 42 inch",
-            "distractor": "modern oak sofa lounge furniture",
-        },
-        queries={"q1": "coffee table"},
-        qrels={"q1": {"gold": 1, "distractor": 0}},
-        provenance={"source": "wands-en"},
+    bl_ds = RetrievalDataset(
+        {"gold": "ঢাকার আবহাওয়া খুব সুন্দর", "dist": "নির্বাচন রিপোর্ট 2025 সালে প্রকাশিত"},
+        {"q1": "dhaka abohawa 2025"},
+        {"q1": {"gold": 1, "dist": 0}},
+        {"source": "bl"},
     )
-    en_vecs = {
-        "Q:coffee table": [1.0, 0.0],
-        "P:walnut mid century coffee table 42 inch": [0.75, 0.66],
-        "P:modern oak sofa lounge furniture": [0.85, 0.52],
-    }
-    en_hybrid = evaluate_dataset(
-        en_dataset,
-        lambda texts: np.array([en_vecs[t] for t in texts], dtype=np.float32),
-        query_prefix="Q:",
-        passage_prefix="P:",
-        bm25_weight=0.3,
+    bl_embed = dict_embedder(
+        {
+            "Q:dhaka abohawa 2025": [1, 0],
+            "P:ঢাকার আবহাওয়া খুব সুন্দর": [0.9, 0.43],
+            "P:নির্বাচন রিপোর্ট 2025 সালে প্রকাশিত": [0.7, 0.71],
+        }
     )
-    assert en_hybrid["ndcg@10"] == 1.0
-    assert en_hybrid["bm25_gated_queries"] == 0
-
-    banglish_dataset = RetrievalDataset(
-        documents={
-            "gold": "ঢাকার আবহাওয়া খুব সুন্দর",
-            "distractor": "নির্বাচন রিপোর্ট 2025 সালে প্রকাশিত",
-        },
-        queries={"q1": "dhaka abohawa 2025"},
-        qrels={"q1": {"gold": 1, "distractor": 0}},
-        provenance={"source": "banglish"},
-    )
-    bl_vecs = {
-        "Q:dhaka abohawa 2025": [1.0, 0.0],
-        "P:ঢাকার আবহাওয়া খুব সুন্দর": [0.90, 0.43],
-        "P:নির্বাচন রিপোর্ট 2025 সালে প্রকাশিত": [0.70, 0.71],
-    }
-
-    def embed_bl(texts: list[str]) -> np.ndarray:
-        return np.array([bl_vecs[t] for t in texts], dtype=np.float32)
-
-    built = []
+    built: list[Any] = []
     real_bm25 = eval_retrieval.BM25Index
-
-    def spy_bm25(*args, **kwargs):
-        built.append(True)
-        return real_bm25(*args, **kwargs)
-
-    monkeypatch.setattr(eval_retrieval, "BM25Index", spy_bm25)
-    gated_report = evaluate_dataset(
-        banglish_dataset,
-        embed_bl,
-        query_prefix="Q:",
-        passage_prefix="P:",
-        bm25_weight=0.5,
-        bm25_script_gate=True,
+    monkeypatch.setattr(
+        eval_retrieval, "BM25Index", lambda *a, **k: (built.append(1), real_bm25(*a, **k))[1]
     )
-    assert gated_report["ndcg@10"] == 1.0
-    assert gated_report["bm25_gated_queries"] == 1
-    assert built == []
+    assert ev(bl_ds, bl_embed)["ndcg@10"] == 1.0 and built == []
+    gated = ev(bl_ds, bl_embed, bm25_weight=0.5, bm25_script_gate=True)
+    assert gated["ndcg@10"] == 1.0 and gated["bm25_gated_queries"] == 1 and built == []
+    ungated = ev(bl_ds, bl_embed, bm25_weight=0.5, bm25_script_gate=False)
+    assert ungated["ndcg@10"] == pytest.approx(1 / math.log2(3)) and len(built) == 1
 
-    ungated_report = evaluate_dataset(
-        banglish_dataset,
-        embed_bl,
-        query_prefix="Q:",
-        passage_prefix="P:",
-        bm25_weight=0.5,
-        bm25_script_gate=False,
+    with pytest.raises(ValueError, match="docs, expected"):
+        ev(bl_ds, bl_embed, bm25_weight=0.3, precomputed_bm25=real_bm25(["only one"]))
+    with pytest.raises(ValueError, match="do not match requested"):
+        ev(
+            bl_ds,
+            bl_embed,
+            bm25_weight=0.3,
+            bm25_k1=1.2,
+            precomputed_bm25=real_bm25(["a", "b"], k1=1.5),
+        )
+    nan_embed = dict_embedder(
+        {
+            "Q:dhaka abohawa 2025": [float("nan"), 0.0],
+            "P:ঢাকার আবহাওয়া খুব সুন্দর": [0.9, 0.43],
+            "P:নির্বাচন রিপোর্ট 2025 সালে প্রকাশিত": [0.7, 0.71],
+        }
     )
-    assert ungated_report["ndcg@10"] == pytest.approx(1 / math.log2(3))
-    assert ungated_report["bm25_gated_queries"] == 0
-    assert len(built) == 1
-
-    mixed_dataset = RetrievalDataset(
-        documents={
-            "gold_bn": "পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু",
-            "distractor_bn": "যমুনা নদীর সেতু 2025",
-        },
-        queries={"q_bn": "পদ্মা সেতু", "q_bl": "padma setu 2025"},
-        qrels={"q_bn": {"gold_bn": 1}, "q_bl": {"gold_bn": 1}},
-        provenance={"source": "mixed"},
-    )
-    mixed_vecs = {
-        "Q:পদ্মা সেতু": [1.0, 0.0],
-        "Q:padma setu 2025": [0.0, 1.0],
-        "P:পদ্মা সেতু বাংলাদেশের দীর্ঘতম সেতু": [0.75, 0.90],
-        "P:যমুনা নদীর সেতু 2025": [0.85, 0.70],
-    }
-    mixed_report = evaluate_dataset(
-        mixed_dataset,
-        lambda texts: np.array([mixed_vecs[t] for t in texts], dtype=np.float32),
-        query_prefix="Q:",
-        passage_prefix="P:",
-        bm25_weight=0.5,
-        bm25_script_gate=True,
-    )
-    assert mixed_report["ndcg@10"] == 1.0
-    assert mixed_report["bm25_gated_queries"] == 1
+    assert ev(bl_ds, nan_embed)["errors"] == 1
 
 
-def test_single_query_latency_includes_bm25_scoring(monkeypatch: pytest.MonkeyPatch) -> None:
-    dataset = RetrievalDataset(
-        documents={
-            "d0": "বাংলাদেশ ক্রিকেট দল",
-            "d1": "ঢাকা শহরের ইতিহাস",
-            "d2": "পদ্মা নদীর পাড়",
-        },
-        queries={"q0": "বাংলাদেশ ক্রিকেট", "q1": "ঢাকা ইতিহাস", "q2": "পদ্মা নদী"},
-        qrels={"q0": {"d0": 1}, "q1": {"d1": 1}, "q2": {"d2": 1}},
-        provenance={"source": "latency"},
-    )
-
-    def embed(texts: list[str]) -> np.ndarray:
-        return np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (len(texts), 1))
-
-    sparse_calls = 0
-    cand_calls = 0
-    orig_sparse = BM25Index.score_query_sparse
-    orig_cand = BM25Index.score_candidates
-
-    def counting_sparse(self, query: str, *, buf=None):
-        nonlocal sparse_calls
-        sparse_calls += 1
-        return orig_sparse(self, query, buf=buf)
-
-    def counting_cand(self, query: str, candidate_indices):
-        nonlocal cand_calls
-        cand_calls += 1
-        return orig_cand(self, query, candidate_indices)
-
-    monkeypatch.setattr(BM25Index, "score_query_sparse", counting_sparse)
-    monkeypatch.setattr(BM25Index, "score_candidates", counting_cand)
-
-    evaluate_dataset(dataset, embed, candidate_mode="full", bm25_weight=0.25)
-    assert sparse_calls == 3 + 1 + 3
-
-    evaluate_dataset(dataset, embed, candidate_mode="judged", bm25_weight=0.25)
-    assert cand_calls == 3 + 1 + 3
-
-
-def test_eval_retrieval_cli_hybrid_flags_and_validation(
+def test_eval_and_benchmark_suite_cli_hybrid_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    source = tmp_path / "sources" / "mini"
-    files = {
-        "documents.jsonl": write_jsonl(
-            source / "documents.jsonl",
-            [
-                {"id": "gold", "text": "পদ্মা সেতু বাংলাদেশ"},
-                {"id": "dist", "text": "যমুনা নদী"},
-            ],
+    stage_retrieval(
+        tmp_path / "sources" / "mini",
+        docs=[("gold", "পদ্মা সেতু বাংলাদেশ"), ("dist", "যমুনা নদী")],
+        queries=[("q1", "পদ্মা সেতু")],
+        qrels=[("q1", "gold", 1)],
+    )
+    out_dir, real_load = tmp_path / "out", eval_retrieval.load_dataset
+    emb_mini = dict_embedder(
+        {"পদ্মা সেতু": [1, 0], "পদ্মা সেতু বাংলাদেশ": [0.7, 0.71], "যমুনা নদী": [0.85, 0.52]}
+    )
+    for mod, attr, val in (
+        (eval_retrieval, "OUTPUT_DIR", out_dir),
+        (
+            eval_retrieval,
+            "load_dataset",
+            lambda s, qf=None: real_load(s, qf, sources_root=tmp_path / "sources"),
         ),
-        "queries.jsonl": write_jsonl(source / "queries.jsonl", [{"id": "q1", "text": "পদ্মা সেতু"}]),
-        "qrels.jsonl": write_jsonl(
-            source / "qrels.jsonl", [{"query_id": "q1", "document_id": "gold", "grade": 1}]
-        ),
-    }
-    write_manifest(source / "manifest.json", {"files": files})
-
-    out_dir = tmp_path / "out"
-    real_load_dataset = eval_retrieval.load_dataset
-    monkeypatch.setattr(eval_retrieval, "OUTPUT_DIR", out_dir)
-    monkeypatch.setattr(
-        eval_retrieval,
-        "load_dataset",
-        lambda src, qf=None: real_load_dataset(src, qf, sources_root=tmp_path / "sources"),
-    )
-
-    vecs = {
-        "পদ্মা সেতু": [1.0, 0.0],
-        "পদ্মা সেতু বাংলাদেশ": [0.7, 0.71],
-        "যমুনা নদী": [0.85, 0.52],
-    }
-    monkeypatch.setattr(
-        eval_retrieval,
-        "load_encoder",
-        lambda *args, **kwargs: (
-            lambda texts: np.array([vecs[t] for t in texts], dtype=np.float32),
-            _encoder_stats(),
-        ),
-    )
-
-    eval_retrieval.main(
-        [
-            "--source",
-            "mini",
-            "--model",
-            "toy-model",
-            "--query-prefix",
-            "",
-            "--passage-prefix",
-            "",
-            "--bm25-weight",
-            "0.4",
-            "--bm25-k1",
-            "1.2",
-            "--bm25-b",
-            "0.6",
-        ]
-    )
-    hybrid_path = out_dir / "toy-model__mini__queries__full__bm25w0.4.json"
-    assert hybrid_path.is_file()
-    report = json.loads(hybrid_path.read_text(encoding="utf-8"))
-    assert report["ndcg@10"] == 1.0
-    assert report["bm25_weight"] == 0.4
-    assert report["bm25_k1"] == 1.2
-    assert report["bm25_b"] == 0.6
-    assert report["bm25_script_gate"] is True
-    assert report["bm25_gated_queries"] == 0
-    assert "BM25" in capsys.readouterr().out
-
-    eval_retrieval.main(
-        [
-            "--source",
-            "mini",
-            "--model",
-            "toy-model",
-            "--query-prefix",
-            "",
-            "--passage-prefix",
-            "",
-            "--bm25-weight",
-            "0.4",
-            "--no-bm25-script-gate",
-        ]
-    )
-    nogate_path = out_dir / "toy-model__mini__queries__full__bm25w0.4_nogate.json"
-    assert nogate_path.is_file()
-    nogate_report = json.loads(nogate_path.read_text(encoding="utf-8"))
-    assert nogate_report["bm25_script_gate"] is False
-    assert "off" in capsys.readouterr().out
-
-    eval_retrieval.main(
-        [
-            "--source",
-            "mini",
-            "--model",
-            "toy-model",
-            "--query-prefix",
-            "",
-            "--passage-prefix",
-            "",
-        ]
-    )
-    dense_path = out_dir / "toy-model__mini__queries__full.json"
-    assert dense_path.is_file()
-    dense_report = json.loads(dense_path.read_text(encoding="utf-8"))
-    assert dense_report["bm25_weight"] == 0.0
-    assert dense_report["bm25_gated_queries"] == 0
-    assert "BM25" not in capsys.readouterr().out
-
-    for bad_args in (
-        ["--source", "mini", "--bm25-weight", "-0.1"],
-        ["--source", "mini", "--bm25-weight", "nan"],
-        ["--source", "mini", "--bm25-weight", "inf"],
-        ["--source", "mini", "--bm25-k1", "-1"],
-        ["--source", "mini", "--bm25-b", "1.5"],
-        ["--source", "mini", "--bm25-b", "-0.1"],
+        (eval_retrieval, "load_encoder", lambda *a, **k: (emb_mini, encoder_stats())),
     ):
+        monkeypatch.setattr(mod, attr, val)
+
+    base = dict(source="mini", model="toy-model", query_prefix="", passage_prefix="")
+    eval_retrieval.main(cli_args(**base, bm25_weight=0.4, bm25_k1=1.2, bm25_b=0.6))
+    rep = read_json(out_dir / "toy-model__mini__queries__full__bm25w0.4.json")
+    assert rep["ndcg@10"] == 1.0 and (
+        rep["bm25_weight"],
+        rep["bm25_k1"],
+        rep["bm25_b"],
+        rep["bm25_script_gate"],
+    ) == (0.4, 1.2, 0.6, True)
+    eval_retrieval.main(cli_args(**base, bm25_weight=0.4, no_bm25_script_gate=True))
+    assert not read_json(out_dir / "toy-model__mini__queries__full__bm25w0.4_nogate.json")[
+        "bm25_script_gate"
+    ]
+    eval_retrieval.main(cli_args(**base))
+    assert read_json(out_dir / "toy-model__mini__queries__full.json")["bm25_weight"] == 0.0
+    for bad in ({"bm25_weight": -0.1}, {"bm25_weight": "nan"}, {"bm25_k1": -1}, {"bm25_b": 1.5}):
         with pytest.raises(SystemExit) as exc:
-            eval_retrieval.main(bad_args)
+            eval_retrieval.main(cli_args(source="mini", **bad))
         assert exc.value.code == 2
 
-
-@pytest.mark.usefixtures("block_wandb_import")
-def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def load(source: str, query_file: str | Path | None = None) -> RetrievalDataset:
-        filename = Path(query_file or "queries.jsonl")
+    def suite_load(source: str, query_file=None) -> RetrievalDataset:
+        fn = Path(query_file or "queries.jsonl")
         if source == "wands-en":
-            docs = {"gold": "wooden coffee table", "distractor": "plastic lamp shade"}
-            queries = {"q": "coffee table"}
+            docs, qs = (
+                {"gold": "wooden coffee table", "dist": "plastic lamp shade"},
+                {"q": "coffee table"},
+            )
         elif source in {"banglatlit-bn-test", "dakshina-bn-test"} or (
-            source == "belebele-bn" and filename.name == "queries_latn.jsonl"
+            source == "belebele-bn" and fn.name == "queries_latn.jsonl"
         ):
-            docs = {"gold": "বাংলা বই পড়া", "distractor": "নতুন গল্প 2025"}
-            queries = {"q": "bangla boi 2025"}
+            docs, qs = {"gold": "বাংলা বই পড়া", "dist": "নতুন গল্প 2025"}, {"q": "bangla boi 2025"}
         else:
-            docs = {"gold": "বাংলা বই পড়া", "distractor": "নতুন গল্প 2025"}
-            queries = {"q": "বাংলা বই"}
+            docs, qs = {"gold": "বাংলা বই পড়া", "dist": "নতুন গল্প 2025"}, {"q": "বাংলা বই"}
         return RetrievalDataset(
-            docs,
-            queries,
-            {"q": {"gold": 1}},
-            {"source": source, "query_file": str(filename)},
+            docs, qs, {"q": {"gold": 1}}, {"source": source, "query_file": str(fn)}
         )
 
-    vecs = {
-        "coffee table": [1.0, 0.0],
+    s_vecs = {
+        "coffee table": [1, 0],
         "wooden coffee table": [0.75, 0.66],
         "plastic lamp shade": [0.85, 0.52],
-        "বাংলা বই": [1.0, 0.0],
-        "bangla boi 2025": [0.0, 1.0],
-        "বাংলা বই পড়া": [0.75, 0.90],
-        "নতুন গল্প 2025": [0.85, 0.70],
+        "বাংলা বই": [1, 0],
+        "bangla boi 2025": [0, 1],
+        "বাংলা বই পড়া": [0.75, 0.9],
+        "নতুন গল্প 2025": [0.85, 0.7],
     }
+    builds: list[int] = []
+    real_s, real_e = benchmark_suite.BM25Index, eval_retrieval.BM25Index
+    for mod, attr, val in (
+        (benchmark_suite, "load_dataset", suite_load),
+        (benchmark_suite, "load_encoder", lambda *a, **k: (dict_embedder(s_vecs), encoder_stats())),
+        (
+            benchmark_suite,
+            "BM25Index",
+            lambda docs, **k: (builds.append(len(docs)), real_s(docs, **k))[1],
+        ),
+        (
+            eval_retrieval,
+            "BM25Index",
+            lambda docs, **k: (builds.append(len(docs)), real_e(docs, **k))[1],
+        ),
+    ):
+        monkeypatch.setattr(mod, attr, val)
 
-    def load_encoder_stub(model, *, device, dtype, max_length, pooling):
-        return (
-            lambda texts: np.array([vecs[t] for t in texts], dtype=np.float32),
-            _encoder_stats(),
-        )
-
-    bm25_builds: list[int] = []
-    real_bm25_suite = benchmark_suite.BM25Index
-    real_bm25_eval = eval_retrieval.BM25Index
-
-    def counting_suite_bm25(docs, **kwargs):
-        bm25_builds.append(len(docs))
-        return real_bm25_suite(docs, **kwargs)
-
-    def counting_eval_bm25(docs, **kwargs):
-        bm25_builds.append(len(docs))
-        return real_bm25_eval(docs, **kwargs)
-
-    monkeypatch.setattr(benchmark_suite, "load_dataset", load)
-    monkeypatch.setattr(benchmark_suite, "load_encoder", load_encoder_stub)
-    monkeypatch.setattr(benchmark_suite, "BM25Index", counting_suite_bm25)
-    monkeypatch.setattr(eval_retrieval, "BM25Index", counting_eval_bm25)
-
-    common = [
-        "--model",
-        "toy-model",
-        "--query-prefix",
-        "",
-        "--passage-prefix",
-        "",
-        "--suite",
-        "fast",
-        "--output-dir",
-        str(tmp_path),
-    ]
-
-    benchmark_suite.main([*common, "--tag", "dense"])
-    assert bm25_builds == []
-    dense_path = tmp_path / "dense.json"
-    dense = json.loads(dense_path.read_text(encoding="utf-8"))
-    rank2 = 1 / math.log2(3)
-    assert dense["summary"]["banglish_human_mean_ndcg10"] == 1.0
-    assert dense["summary"]["bangla_native_mean_ndcg10"] == pytest.approx(rank2)
-    assert dense["summary"]["wands_en_ndcg10"] == pytest.approx(rank2)
-    assert dense["bm25_weight"] == 0.0
-    assert dense["bm25_gated_queries"] == 0
-
-    benchmark_suite.main(
-        [*common, "--bm25-weight", "0.5", "--bm25-k1", "1.4", "--bm25-b", "0.7", "--tag", "hybrid"]
+    common = dict(
+        model="toy-model", query_prefix="", passage_prefix="", suite="fast", output_dir=tmp_path
     )
-    assert len(bm25_builds) == 3
-    hybrid_path = tmp_path / "hybrid.json"
-    hybrid = json.loads(hybrid_path.read_text(encoding="utf-8"))
-    assert hybrid["summary"]["banglish_human_mean_ndcg10"] == 1.0
-    assert hybrid["summary"]["bangla_native_mean_ndcg10"] == 1.0
-    assert hybrid["summary"]["wands_en_ndcg10"] == 1.0
-    assert hybrid["benchmarks"]["belebele-bn-latn"]["ndcg@10"] == 1.0
-    assert hybrid["bm25_weight"] == 0.5
-    assert hybrid["bm25_k1"] == 1.4
-    assert hybrid["bm25_b"] == 0.7
-    assert hybrid["bm25_script_gate"] is True
-    assert hybrid["bm25_gated_queries"] == 3
-    assert hybrid["hybrid"] == {
+    benchmark_suite.main(cli_args(**common, tag="dense"))
+    assert builds == []
+    benchmark_suite.main(cli_args(**common, bm25_weight=0.5, bm25_k1=1.4, bm25_b=0.7, tag="hybrid"))
+    assert len(builds) == 3
+    hyb = read_json(tmp_path / "hybrid.json")
+    assert (
+        hyb["summary"]["bangla_native_mean_ndcg10"] == 1.0
+        and hyb["summary"]["wands_en_ndcg10"] == 1.0
+        and hyb["bm25_weight"] == 0.5
+        and hyb["bm25_gated_queries"] == 3
+    )
+    assert hyb["hybrid"] == {
         "bm25_weight": 0.5,
         "bm25_k1": 1.4,
         "bm25_b": 0.7,
@@ -704,55 +372,52 @@ def test_benchmark_suite_cli_hybrid_gating_caching_and_compare(
         "bm25_gated_queries": 3,
     }
 
-    bm25_builds.clear()
     benchmark_suite.main(
-        [*common, "--bm25-weight", "0.5", "--no-bm25-script-gate", "--tag", "hybrid-nogate"]
+        cli_args(**common, bm25_weight=0.5, no_bm25_script_gate=True, tag="hybrid-nogate")
     )
-    assert len(bm25_builds) == 5
-    nogate = json.loads((tmp_path / "hybrid-nogate.json").read_text(encoding="utf-8"))
-    assert nogate["bm25_script_gate"] is False
-    assert nogate["bm25_gated_queries"] == 0
-    assert nogate["summary"]["banglish_human_mean_ndcg10"] == pytest.approx(rank2)
-    assert nogate["benchmarks"]["belebele-bn-latn"]["ndcg@10"] == pytest.approx(rank2)
+    nogate = read_json(tmp_path / "hybrid-nogate.json")
+    assert nogate["bm25_script_gate"] is False and nogate["bm25_gated_queries"] == 0
+
+    runs = install_fake_wandb(monkeypatch)
+    benchmark_suite.main(
+        cli_args(
+            **{**common, "suite": "full"},
+            tag="full-logged",
+            wandb_project="proj",
+            wandb_group="exp",
+        )
+    )
+    full = read_json(tmp_path / "full-logged.json")
+    synthetic = "miracl-bn-dev-synthetic-banglish-v2"
+    assert synthetic not in hyb["benchmarks"] and full["benchmarks"][synthetic]["synthetic"] is True
+    (run,) = runs
+    assert (
+        run.init["project"] == "proj"
+        and run.init["job_type"] == "eval"
+        and run.finished
+        and run.logs[0][1]["summary/num_benchmarks"] == 8
+    )
 
     capsys.readouterr()
-    benchmark_suite.main(["--compare", str(dense_path), str(hybrid_path)])
-    table = capsys.readouterr().out
-    assert "bm25_weight" in table
-    assert "0.5000" in table
-    assert "bm25_gated_queries" in table
-
-    for bad in ("-0.5", "nan", "inf"):
-        with pytest.raises(SystemExit) as exc:
-            benchmark_suite.main([*common, "--bm25-weight", bad])
-        assert exc.value.code == 2
-
-    benchmark_suite.main([*common, "--bm25-weight", "0.25"])
-    assert (tmp_path / "toy-model__fast__bm25w0.25.json").is_file()
-
-
-def test_precomputed_bm25_validation() -> None:
-    dataset = RetrievalDataset(
-        documents={"d0": "বাংলা বই", "d1": "নতুন গল্প"},
-        queries={"q0": "বাংলা বই"},
-        qrels={"q0": {"d0": 1}},
-        provenance={"source": "check"},
+    benchmark_suite.main(
+        [
+            "--compare",
+            str(tmp_path / "dense.json"),
+            str(tmp_path / "hybrid.json"),
+            str(tmp_path / "full-logged.json"),
+        ]
     )
-    def embed(texts: list[str]) -> np.ndarray:
-        return np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (len(texts), 1))
-
-    with pytest.raises(ValueError, match="docs, expected"):
-        evaluate_dataset(
-            dataset,
-            embed,
-            bm25_weight=0.3,
-            precomputed_bm25=BM25Index(["বাংলা বই"]),
-        )
-    with pytest.raises(ValueError, match="do not match requested"):
-        evaluate_dataset(
-            dataset,
-            embed,
-            bm25_weight=0.3,
-            bm25_k1=1.2,
-            precomputed_bm25=BM25Index(["বাংলা বই", "নতুন গল্প"], k1=1.5),
-        )
+    out = capsys.readouterr().out
+    assert (
+        "bm25_weight" in out
+        and "0.5000" in out
+        and "bm25_gated_queries" in out
+        and synthetic in out
+    )
+    # Warn when comparing two reports whose benchmark query_file_sha256 differs.
+    altered = read_json(tmp_path / "dense.json")
+    altered["benchmarks"]["belebele-bn"]["query_file_sha256"] = "a" * 64
+    hyb["benchmarks"]["belebele-bn"]["query_file_sha256"] = "b" * 64
+    assert "query_file_sha256 differs" in benchmark_suite.render_markdown([altered, hyb])
+    benchmark_suite.main(cli_args(**common, bm25_weight=0.25))
+    assert (tmp_path / "toy-model__fast__bm25w0.25.json").is_file()

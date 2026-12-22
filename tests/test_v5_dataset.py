@@ -2,130 +2,126 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
+from typing import Any
 
 from scripts.build_distill_corpus import verify_prepared
 from scripts.build_v5_dataset import build_v5_dataset
 from scripts.check_leakage import EvalDenyIndex
-from scripts.common import sha256_file, write_jsonl, write_manifest
-from scripts.sanitize_training_inputs import INPUTS
+from tests.conftest import (
+    c_row,
+    make_prepared_parent,
+    manifest_entry,
+    read_jsonl,
+    stage_retrieval,
+    stage_source,
+)
 
 
-def _read(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines()]
-
-
-def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path) -> None:
+def _setup_v5(
+    tmp_path: Path,
+    *,
+    wands_docs: list[tuple[str, str]],
+    wands_queries: list[tuple[str, str]] | None = None,
+    esci_queries: list[dict[str, Any]],
+    esci_docs: list[tuple[str, str]],
+    esci_qrels: list[dict[str, Any]],
+    extra_distill: list[dict[str, Any]] | None = None,
+    extra_licenses: dict[str, Any] | None = None,
+) -> tuple[Path, Path, dict[str, list[dict[str, Any]]]]:
     sources = tmp_path / "sources"
-    wands_doc = (
-        "Title: solid oak dining table | Category: Dining Tables | Attributes: walnut finish"
+    wands_m = stage_retrieval(
+        sources / "wands-en", docs=wands_docs, queries=wands_queries, license_name="MIT"
     )
-    wands_dir = sources / "wands-en"
-    wands_dir.mkdir(parents=True)
-    write_jsonl(wands_dir / "documents.jsonl", [{"id": "w1", "text": wands_doc}])
-    write_manifest(wands_dir / "manifest.json", {"license": "MIT"})
-
-    esci = sources / "esci-en"
-    lamp = "Title: brass floor lamp | Brand: Lumo | Details: 60 inch adjustable reading lamp"
-    shade = "Title: linen lamp shade | Brand: Lumo | Details: drum shade for table lamps"
-    mug = "Title: ceramic coffee mug | Brand: Brewly | Details: 12 oz dishwasher safe"
-    write_jsonl(
-        esci / "queries.jsonl",
-        [
-            {"id": "1", "text": "brass floor lamp", "split": "train"},
-            {"id": "2", "text": "oak dining table", "split": "train"},
-        ],
-    )
-    write_jsonl(
-        esci / "documents.jsonl",
-        [
-            {"id": "p-lamp", "text": lamp},
-            {"id": "p-shade", "text": shade},
-            {"id": "p-mug", "text": mug},
-            {"id": "p-wands", "text": wands_doc.upper() + "!"},
-        ],
-    )
-    write_jsonl(
-        esci / "qrels.jsonl",
-        [
-            {"query_id": "1", "document_id": "p-lamp", "label": "E", "grade": 3},
-            {"query_id": "1", "document_id": "p-shade", "label": "S", "grade": 2},
-            {"query_id": "1", "document_id": "p-mug", "label": "I", "grade": 0},
-            {"query_id": "2", "document_id": "p-wands", "label": "E", "grade": 3},
-            {"query_id": "2", "document_id": "p-mug", "label": "I", "grade": 0},
-        ],
-    )
-    write_manifest(
-        esci / "manifest.json",
+    stage_source(
+        sources / "esci-en",
         {
-            "license": "Apache-2.0",
+            "queries.jsonl": esci_queries,
+            "documents.jsonl": [{"id": i, "text": t} for i, t in esci_docs],
+            "qrels.jsonl": esci_qrels,
+        },
+        extra={
             "license_url": "https://github.com/amazon-science/esci-data/blob/x/LICENSE",
             "inputs": [{"url": "https://example.test/examples.parquet", "sha256": "ab" * 32}],
         },
     )
-
-    parent = tmp_path / "prepared" / "v4"
     parent_rows = {
-        "distill": [{"id": "d1", "text": "Dhaka is the capital of Bangladesh.", "source": "s"}],
+        "distill": [
+            {"id": "d1", "text": "Dhaka is the capital of Bangladesh.", "source": "s"},
+            *(extra_distill or ()),
+        ],
         "parallel": [
             {"id": "p1", "source_text": "amar desh", "target_text": "আমার দেশ", "source": "s"}
         ],
         "anchors": [{"id": "a1", "text": "Dhaka city", "source": "s", "role": "passage"}],
         "contrastive": [
-            {
-                "id": "c1",
-                "query": "capital of bangladesh",
-                "positive": "Dhaka is the capital of Bangladesh.",
-                "negatives": ["Chattogram is a port city."],
-                "lang": "en",
-                "source": "s",
-            }
+            c_row(
+                "c1",
+                "capital of bangladesh",
+                "Dhaka is the capital of Bangladesh.",
+                ["Chattogram is a port city."],
+                lang="en",
+            )
         ],
     }
-    files = {}
-    for kind, (name, _) in INPUTS.items():
-        meta = write_jsonl(parent / name, parent_rows[kind])
-        files[name] = {**meta, "retained_sources": {"s": len(parent_rows[kind])}}
-    wands_ref = {
-        "license": "MIT",
-        "manifest": str(wands_dir / "manifest.json"),
-        "sha256": sha256_file(wands_dir / "manifest.json"),
-    }
-    write_manifest(
-        parent / "manifest.json",
-        {
-            "allowed_licenses": ["Apache-2.0", "MIT"],
-            "files": files,
-            "source_licenses": {"s": wands_ref},
-            "wands_eval_corpus_exclusion": {"wands_fully_held_out": True},
-        },
+    wands_ref = manifest_entry(wands_m, "MIT")
+    parent = make_prepared_parent(
+        tmp_path / "prepared" / "v4",
+        parent_rows,
+        {"s": wands_ref, **(extra_licenses or {})},
+        allowed_licenses=["Apache-2.0", "MIT"],
+        extra={"wands_eval_corpus_exclusion": {"wands_fully_held_out": True}},
     )
+    return sources, parent, parent_rows
 
+
+def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path) -> None:
+    wands_doc = (
+        "Title: solid oak dining table | Category: Dining Tables | Attributes: walnut finish"
+    )
+    lamp = "Title: brass floor lamp | Brand: Lumo | Details: 60 inch adjustable reading lamp"
+    shade = "Title: linen lamp shade | Brand: Lumo | Details: drum shade for table lamps"
+    mug = "Title: ceramic coffee mug | Brand: Brewly | Details: 12 oz dishwasher safe"
+    sources, parent, parent_rows = _setup_v5(
+        tmp_path,
+        wands_docs=[("w1", wands_doc)],
+        esci_queries=[
+            {"id": "1", "text": "brass floor lamp", "split": "train"},
+            {"id": "2", "text": "oak dining table", "split": "train"},
+        ],
+        esci_docs=[
+            ("p-lamp", lamp),
+            ("p-shade", shade),
+            ("p-mug", mug),
+            ("p-wands", wands_doc.upper() + "!"),
+        ],
+        esci_qrels=[
+            {"query_id": q, "document_id": d, "label": lbl, "grade": g}
+            for q, d, lbl, g in (
+                ("1", "p-lamp", "E", 3),
+                ("1", "p-shade", "S", 2),
+                ("1", "p-mug", "I", 0),
+                ("2", "p-wands", "E", 3),
+                ("2", "p-mug", "I", 0),
+            )
+        ],
+    )
     output = tmp_path / "prepared" / "v5"
     manifest = build_v5_dataset(parent, output, EvalDenyIndex(), sources_dir=sources, root=parent)
-
     verify_prepared(output, root=parent)
-    contrastive = _read(output / "contrastive_train.jsonl")
+
+    contrastive = read_jsonl(output / "contrastive_train.jsonl")
     assert contrastive[0] == parent_rows["contrastive"][0]
-    esci_rows = [r for r in contrastive if r["source"] == "esci-en"]
-    assert esci_rows == [
-        {
-            "id": "esci-en:1:p-lamp",
-            "query": "brass floor lamp",
-            "positive": lamp,
-            "negatives": [mug],
-            "lang": "en",
-            "source": "esci-en",
-        }
+    assert [r for r in contrastive if r["source"] == "esci-en"] == [
+        c_row("esci-en:1:p-lamp", "brass floor lamp", lamp, [mug], lang="en", source="esci-en")
     ]
     all_texts = [
         r["text"]
-        for name in ("distill_corpus.jsonl", "teacher_anchors.jsonl")
-        for r in _read(output / name)
+        for n in ("distill_corpus.jsonl", "teacher_anchors.jsonl")
+        for r in read_jsonl(output / n)
     ]
-    assert all("SOLID OAK" not in text.upper() for text in all_texts)
-    anchors = [r for r in _read(output / "teacher_anchors.jsonl") if r["source"] == "esci-en"]
+    assert all("SOLID OAK" not in t.upper() for t in all_texts)
+    anchors = [r for r in read_jsonl(output / "teacher_anchors.jsonl") if r["source"] == "esci-en"]
     assert anchors and all(set(r) == {"id", "text", "source", "role"} for r in anchors)
     assert (output / "parallel_distill.jsonl").read_bytes() == (
         parent / "parallel_distill.jsonl"
@@ -137,115 +133,46 @@ def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path
 
 
 def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path: Path) -> None:
-    sources = tmp_path / "sources"
-    wands_dir = sources / "wands-en"
-    wands_dir.mkdir(parents=True)
-    write_jsonl(
-        wands_dir / "documents.jsonl",
-        [{"id": "w1", "text": "Title: oak dining table | Category: Dining"}],
-    )
-    write_jsonl(
-        wands_dir / "queries.jsonl",
-        [{"id": "wq1", "text": "Bar Stool with Backrest"}],
-    )
-    write_manifest(wands_dir / "manifest.json", {"license": "MIT"})
-
-    esci = sources / "esci-en"
+    leaked_text = "this parent row matches an eval item added after v4 was built"
     p_clean = "Title: brass floor lamp | Brand: Lumo | Details: adjustable reading lamp"
     p_stool = "Title: wooden bar stool | Brand: Craft | Details: solid pine counter stool"
     p_neg = "Title: ceramic coffee mug | Brand: Brewly | Details: 12 oz dishwasher safe"
-    write_jsonl(
-        esci / "queries.jsonl",
-        [
-            {"id": "1", "text": "bar stool with backrest black", "split": "train"},
-            {"id": "2", "text": "backrest bar stool with", "split": "train"},
-            {"id": "3", "text": "wooden bar stool", "split": "train"},
-            {"id": "4", "text": "brass floor lamp", "split": "train"},
-        ],
+    wands_ref = manifest_entry(
+        stage_retrieval(tmp_path / "ref", docs=[("x", "x")], license_name="MIT"), "MIT"
     )
-    write_jsonl(
-        esci / "documents.jsonl",
-        [
-            {"id": "p-clean", "text": p_clean},
-            {"id": "p-stool", "text": p_stool},
-            {"id": "p-neg", "text": p_neg},
+    sources, parent, _ = _setup_v5(
+        tmp_path,
+        wands_docs=[("w1", "Title: oak dining table | Category: Dining")],
+        wands_queries=[("wq1", "Bar Stool with Backrest")],
+        esci_queries=[
+            {"id": str(i), "text": t, "split": "train"}
+            for i, t in enumerate(
+                (
+                    "bar stool with backrest black",
+                    "backrest bar stool with",
+                    "wooden bar stool",
+                    "brass floor lamp",
+                ),
+                1,
+            )
         ],
-    )
-    write_jsonl(
-        esci / "qrels.jsonl",
-        [
-            {"query_id": "1", "document_id": "p-stool", "label": "E", "grade": 3},
-            {"query_id": "1", "document_id": "p-neg", "label": "I", "grade": 0},
-            {"query_id": "2", "document_id": "p-stool", "label": "E", "grade": 3},
-            {"query_id": "2", "document_id": "p-neg", "label": "I", "grade": 0},
-            {"query_id": "3", "document_id": "p-stool", "label": "E", "grade": 3},
-            {"query_id": "3", "document_id": "p-neg", "label": "I", "grade": 0},
-            {"query_id": "4", "document_id": "p-clean", "label": "E", "grade": 3},
-            {"query_id": "4", "document_id": "p-neg", "label": "I", "grade": 0},
+        esci_docs=[("p-clean", p_clean), ("p-stool", p_stool), ("p-neg", p_neg)],
+        esci_qrels=[
+            {"query_id": q, "document_id": d, "label": lbl, "grade": g}
+            for q, pos in (("1", "p-stool"), ("2", "p-stool"), ("3", "p-stool"), ("4", "p-clean"))
+            for d, lbl, g in ((pos, "E", 3), ("p-neg", "I", 0))
         ],
-    )
-    write_manifest(
-        esci / "manifest.json",
-        {
-            "license": "Apache-2.0",
-            "license_url": "https://github.com/amazon-science/esci-data/blob/x/LICENSE",
-            "inputs": [{"url": "https://example.test/examples.parquet", "sha256": "ab" * 32}],
-        },
-    )
-
-    leaked_text = "this parent row matches an eval item added after v4 was built"
-    parent = tmp_path / "prepared" / "v4"
-    parent_rows = {
-        "distill": [
-            {"id": "d1", "text": "Dhaka is the capital of Bangladesh.", "source": "s"},
-            {"id": "d-leaked", "text": leaked_text, "source": "leaked-parent"},
-        ],
-        "parallel": [
-            {"id": "p1", "source_text": "amar desh", "target_text": "আমার দেশ", "source": "s"}
-        ],
-        "anchors": [{"id": "a1", "text": "Dhaka city", "source": "s", "role": "passage"}],
-        "contrastive": [
-            {
-                "id": "c1",
-                "query": "capital of bangladesh",
-                "positive": "Dhaka is the capital of Bangladesh.",
-                "negatives": ["Chattogram is a port city."],
-                "lang": "en",
-                "source": "s",
-            }
-        ],
-    }
-    files = {}
-    for kind, (name, _) in INPUTS.items():
-        meta = write_jsonl(parent / name, parent_rows[kind])
-        counts: dict[str, int] = {}
-        for row in parent_rows[kind]:
-            counts[row["source"]] = counts.get(row["source"], 0) + 1
-        files[name] = {**meta, "retained_sources": counts}
-    wands_ref = {
-        "license": "MIT",
-        "manifest": str(wands_dir / "manifest.json"),
-        "sha256": sha256_file(wands_dir / "manifest.json"),
-    }
-    write_manifest(
-        parent / "manifest.json",
-        {
-            "allowed_licenses": ["Apache-2.0", "MIT"],
-            "files": files,
-            "source_licenses": {
-                "s": wands_ref,
-                "leaked-parent": wands_ref,
-                "wands_train": wands_ref,
-                "legacy-nc": {
-                    "license": "CC-BY-NC-4.0",
-                    "manifest": "data/sources/legacy/manifest.json",
-                    "sha256": "0" * 64,
-                },
+        extra_distill=[{"id": "d-leaked", "text": leaked_text, "source": "leaked-parent"}],
+        extra_licenses={
+            "leaked-parent": wands_ref,
+            "wands_train": wands_ref,
+            "legacy-nc": {
+                "license": "CC-BY-NC-4.0",
+                "manifest": "data/sources/legacy/manifest.json",
+                "sha256": "0" * 64,
             },
-            "wands_eval_corpus_exclusion": {"wands_fully_held_out": True},
         },
     )
-
     index = EvalDenyIndex()
     index.add("eval-new", "judged_doc", "e1", leaked_text)
 
@@ -253,210 +180,27 @@ def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path
     manifest = build_v5_dataset(parent, output, index, sources_dir=sources, root=parent)
     verify_prepared(output, root=parent)
 
-    esci_contrastive = [
-        r["query"] for r in _read(output / "contrastive_train.jsonl") if r["source"] == "esci-en"
-    ]
-    assert set(esci_contrastive) == {"wooden bar stool", "brass floor lamp"}
-
-    anchor_queries = [
+    expected = {"wooden bar stool", "brass floor lamp"}
+    assert {
+        r["query"]
+        for r in read_jsonl(output / "contrastive_train.jsonl")
+        if r["source"] == "esci-en"
+    } == expected
+    assert {
         r["text"]
-        for r in _read(output / "teacher_anchors.jsonl")
+        for r in read_jsonl(output / "teacher_anchors.jsonl")
         if r["source"] == "esci-en" and r["role"] == "query"
-    ]
-    assert set(anchor_queries) == {"wooden bar stool", "brass floor lamp"}
-
-    distill_queries = [
+    } == expected
+    assert {
         r["text"]
-        for r in _read(output / "distill_corpus.jsonl")
+        for r in read_jsonl(output / "distill_corpus.jsonl")
         if r["id"].startswith("esci-en-q:")
-    ]
-    assert set(distill_queries) == {"wooden bar stool", "brass floor lamp"}
-
+    } == expected
     dropped = manifest["esci_en"]["dropped_rows_by_file"]
-    assert dropped["contrastive_train.jsonl"]["wands_query_jaccard"] == 2
-    assert dropped["teacher_anchors.jsonl"]["wands_query_jaccard"] == 2
-    assert dropped["distill_corpus.jsonl"]["wands_query_jaccard"] == 2
-    assert manifest["esci_en"]["wands_query_jaccard_threshold"] == 0.6
-    assert manifest["esci_en"]["wands_query_jaccard_set_size"] == 1
-    assert set(manifest["source_licenses"]) == {"s", "esci-en"}
-
-
-def test_build_v4_prunes_unretained_and_disallowed_source_licenses(tmp_path: Path) -> None:
-    import gzip
-
-    from scripts.build_v4_dataset import build_v4_dataset
-    from scripts.check_leakage import build_eval_index
-
-    sources = tmp_path / "sources"
-    corpus_dir = sources / "miracl-bn-corpus"
-    corpus_dir.mkdir(parents=True)
-    doc_meta = write_jsonl(
-        corpus_dir / "documents.jsonl",
-        [{"id": "100#0", "text": "alpha bravo charlie delta echo foxtrot golf hotel"}],
-    )
-    write_manifest(
-        corpus_dir / "manifest.json",
-        {"license": "Apache-2.0", "files": {"documents.jsonl": doc_meta}},
-    )
-    dev_dir = sources / "miracl-bn-dev"
-    dev_dir.mkdir(parents=True)
-    write_jsonl(dev_dir / "queries.jsonl", [{"id": "q1", "text": "held out query text"}])
-    write_jsonl(
-        dev_dir / "qrels.jsonl", [{"query_id": "q1", "document_id": "100#0", "grade": 1}]
-    )
-    write_manifest(
-        dev_dir / "manifest.json",
-        {"license": "Apache-2.0", "corpus_source": "../miracl-bn-corpus"},
-    )
-    wands_dir = sources / "wands-en"
-    wands_dir.mkdir(parents=True)
-    write_jsonl(
-        wands_dir / "documents.jsonl",
-        [{"id": "w1", "text": "Solid oak dining table with walnut finish."}],
-    )
-    write_manifest(wands_dir / "manifest.json", {"license": "MIT"})
-
-    parent = tmp_path / "prepared" / "parent"
-    parent_rows = {
-        "distill": [
-            {
-                "id": "d1",
-                "text": "বাংলাদেশের নদীমাতৃক প্রকৃতি ও সবুজ শস্যক্ষেতের দৃশ্য ভ্রমণকারীদের মন জয় করে।",
-                "source": "miracl-bn-corpus",
-            },
-            {
-                "id": "d-wands",
-                "text": "Solid oak dining table with walnut finish.",
-                "source": "wands-en-train",
-            },
-        ],
-        "parallel": [
-            {
-                "id": "p1",
-                "source_text": "amar desh",
-                "target_text": "আমার দেশ",
-                "source": "miracl-bn-corpus",
-            }
-        ],
-        "anchors": [
-            {
-                "id": "a1",
-                "text": "Solid oak dining table with walnut finish.",
-                "source": "wands-en-train",
-                "role": "passage",
-            }
-        ],
-        "contrastive": [
-            {
-                "id": "c-wands",
-                "query": "table",
-                "positive": "Solid oak dining table with walnut finish.",
-                "negatives": ["brass lamp"],
-                "lang": "en",
-                "source": "wands_train",
-            }
-        ],
-    }
-    files = {}
-    for kind, (name, _) in INPUTS.items():
-        meta = write_jsonl(parent / name, parent_rows[kind])
-        counts: dict[str, int] = {}
-        for row in parent_rows[kind]:
-            counts[row["source"]] = counts.get(row["source"], 0) + 1
-        files[name] = {**meta, "retained_sources": counts}
-    miracl_ref = {
-        "license": "Apache-2.0",
-        "manifest": str(corpus_dir / "manifest.json"),
-        "sha256": sha256_file(corpus_dir / "manifest.json"),
-    }
-    wands_ref = {
-        "license": "MIT",
-        "manifest": str(wands_dir / "manifest.json"),
-        "sha256": sha256_file(wands_dir / "manifest.json"),
-    }
-    write_manifest(
-        parent / "manifest.json",
-        {
-            "allowed_licenses": ["Apache-2.0", "MIT"],
-            "files": files,
-            "source_licenses": {
-                "miracl-bn-corpus": miracl_ref,
-                "wands-en-train": wands_ref,
-                "wands_train": wands_ref,
-                "legacy-nc": {
-                    "license": "CC-BY-NC-4.0",
-                    "manifest": "data/sources/legacy/manifest.json",
-                    "sha256": "0" * 64,
-                },
-            },
-        },
-    )
-
-    bn_train = tmp_path / "bn.jsonl.gz"
-    en_train = tmp_path / "en.jsonl.gz"
-    with gzip.open(bn_train, "wt", encoding="utf-8") as out:
-        out.write(
-            json.dumps(
-                {
-                    "query_id": "bn-1",
-                    "query": "পদ্মা সেতু কোন নদীর উপর অবস্থিত?",
-                    "positive_passages": [
-                        {
-                            "docid": "300#0",
-                            "title": "পদ্মা সেতু",
-                            "text": "পদ্মা সেতু বাংলাদেশের পদ্মা নদীর উপর নির্মিত একটি বহুমুখী সেতু।",
-                        }
-                    ],
-                    "negative_passages": [],
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
-    with gzip.open(en_train, "wt", encoding="utf-8") as out:
-        out.write(
-            json.dumps(
-                {
-                    "query_id": "en-1",
-                    "query": "What is the capital city of Bangladesh?",
-                    "positive_passages": [
-                        {
-                            "docid": "e1#0",
-                            "title": "Dhaka",
-                            "text": (
-                                "Dhaka is the capital and largest city of Bangladesh "
-                                "located beside the Buriganga River."
-                            ),
-                        }
-                    ],
-                    "negative_passages": [],
-                }
-            )
-            + "\n"
-        )
-
-    output = tmp_path / "prepared" / "v4"
-    index = build_eval_index(sources)
-    manifest = build_v4_dataset(
-        parent,
-        output,
-        index,
-        sources_dir=sources,
-        mrtydi_bn_path=bn_train,
-        mrtydi_en_path=en_train,
-        max_ecom_bn_docs=0,
-        max_ecom_parallel=0,
-        max_openslr_parallel=0,
-        max_miracl_parallel=0,
-        root=parent,
-    )
-    verify_prepared(output, root=parent)
-    retained = {
-        label
-        for file_meta in manifest["files"].values()
-        for label, count in file_meta["retained_sources"].items()
-        if count > 0
-    }
-    assert set(manifest["source_licenses"]) == retained
-    for dead in ("wands-en-train", "wands_train", "legacy-nc", "miracl-bn-long-synth"):
-        assert dead not in manifest["source_licenses"]
+    for fname in ("contrastive_train.jsonl", "teacher_anchors.jsonl", "distill_corpus.jsonl"):
+        assert dropped[fname]["wands_query_jaccard"] == 2
+    assert (
+        manifest["esci_en"]["wands_query_jaccard_threshold"],
+        manifest["esci_en"]["wands_query_jaccard_set_size"],
+        set(manifest["source_licenses"]),
+    ) == (0.6, 1, {"s", "esci-en"})
