@@ -1,12 +1,4 @@
-"""Expand a prepared distillation corpus with leakage-clean MIRACL Bengali corpus passages.
-
-The parent prepared directory is copied unchanged except for ``distill_corpus.jsonl``, which
-keeps every original row and appends ``--miracl-passages`` new passages from the local MIRACL
-Bengali corpus in seeded hash order. A passage is excluded when it belongs to a Wikipedia
-article judged by MIRACL dev or Mr. TyDi test (judged passages and their siblings; counted as
-``miracl_dev_article``), matches the held-out evaluation deny index,
-duplicates an existing training text, or falls outside the character-length bounds.
-"""
+"""Expand a prepared distillation corpus with leakage-clean MIRACL Bengali passages."""
 
 from __future__ import annotations
 
@@ -15,7 +7,6 @@ import hashlib
 import json
 import shutil
 import sys
-import tarfile
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,22 +18,27 @@ if str(ROOT) not in sys.path:
 
 from scripts.check_leakage import (  # noqa: E402
     EvalDenyIndex,
-    build_eval_index,
     canonicalize,
-    index_wands_holdout,
+    load_eval_index_with_wands,
 )
-from scripts.common import DATA_DIR, DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
-from scripts.generate_banglish_views import iter_jsonl  # noqa: E402
-from scripts.sanitize_training_inputs import INPUTS  # noqa: E402
+from scripts.common import (  # noqa: E402
+    DATA_DIR,
+    DATA_SOURCES,
+    hash_key,
+    iter_jsonl,
+    manifest_ref,
+    read_json,
+    sha256_file,
+    write_jsonl,
+    write_manifest,
+)
+from scripts.sanitize_training_inputs import INPUTS, sanitize  # noqa: E402
 
 DISTILL = INPUTS["distill"][0]
 DEFAULT_PARENT = DATA_DIR / "prepared" / "hillclimb-colab-scored-02"
-DEFAULT_PARENT_SHA256 = "b3f836be00bb6baa15c5ab37e07589ec033c99c2faa6f00be1cec7fb53c11ac8"
-DEFAULT_ARCHIVE = ROOT / "outputs" / "colab" / "clean-colab-02" / "audited-scored.tar.gz"
 DEFAULT_OUTPUT = DATA_DIR / "prepared" / "hillclimb-modal-03"
 DEFAULT_LABEL = "miracl-bn-corpus"
-MIN_CHARS = 40
-MAX_CHARS = 1500
+MIN_CHARS, MAX_CHARS = 40, 1500
 TEXT_FIELDS = ("text", "source_text", "target_text", "query", "positive")
 
 
@@ -50,8 +46,63 @@ def _digest(text: str) -> bytes:
     return hashlib.blake2b(canonicalize(text).encode("utf-8"), digest_size=16).digest()
 
 
+def verify_zero_leakage(staged: Path, index: EvalDenyIndex, label: str) -> None:
+    """Assert staged prepared files have zero EvalDenyIndex matches."""
+    audit = sanitize({kind: staged / INPUTS[kind][0] for kind in INPUTS}, index, None)
+    leaked = {
+        n: info
+        for n, info in audit["inputs"].items()
+        if info["removed_rows"] or info["removed_negatives"]
+    }
+    if leaked:
+        raise ValueError(f"staged {label} dataset failed zero-leakage check: {leaked}")
+
+
+def prune_source_licenses(
+    files_meta: dict[str, Any], all_licenses: dict[str, Any]
+) -> dict[str, Any]:
+    retained = {
+        label
+        for meta in files_meta.values()
+        for label, count in meta["retained_sources"].items()
+        if count > 0
+    }
+    return {label: info for label, info in sorted(all_licenses.items()) if label in retained}
+
+
+def finalize_prepared_dir(
+    output: Path,
+    datasets: dict[str, list[dict[str, Any]]],
+    index: EvalDenyIndex,
+    build_manifest: Any,
+    *,
+    root: Path,
+    label: str,
+    prefix: str,
+) -> dict[str, Any]:
+    """Atomically write prepared JSONLs, assert zero leakage, verify manifest, and rename."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=prefix, dir=output.parent) as temporary:
+        staged = Path(temporary)
+        files_meta = {}
+        for kind, rows in datasets.items():
+            name = INPUTS[kind][0]
+            meta = write_jsonl(staged / name, rows)
+            files_meta[name] = {
+                **meta,
+                "retained_sources": dict(sorted(Counter(r["source"] for r in rows).items())),
+            }
+        verify_zero_leakage(staged, index, label)
+        manifest = build_manifest(files_meta)
+        staged.chmod(0o755)
+        write_manifest(staged / "manifest.json", manifest)
+        verify_prepared(staged, root)
+        staged.rename(output)
+    return manifest
+
+
 def verify_prepared(directory: Path, root: Path = ROOT) -> dict[str, Any]:
-    manifest = json.loads((directory / "manifest.json").read_bytes())
+    manifest = read_json(directory / "manifest.json")
     scoring = manifest.get("banglatlit_quality")
     if scoring and sha256_file(directory / scoring["file"]) != scoring["sha256"]:
         raise ValueError(f"{directory}: {scoring['file']} sha256 mismatch")
@@ -66,35 +117,24 @@ def verify_prepared(directory: Path, root: Path = ROOT) -> dict[str, Any]:
             raise ValueError(f"{path}: record or source counts mismatch")
         for label in labels:
             info = manifest["source_licenses"][label]
+            origin = root / info["manifest"]
             if info["license"] not in manifest["allowed_licenses"]:
                 raise ValueError(f"{label}: license {info['license']} not allowed")
-            origin = root / info["manifest"]
-            if sha256_file(origin) != info["sha256"]:
-                raise ValueError(f"{origin}: sha256 mismatch for {label}")
-            if json.loads(origin.read_bytes())["license"] != info["license"]:
-                raise ValueError(f"{origin}: license mismatch for {label}")
+            if (
+                sha256_file(origin) != info["sha256"]
+                or read_json(origin)["license"] != info["license"]
+            ):
+                raise ValueError(f"{origin}: sha256 or license mismatch for {label}")
     return manifest
 
 
-def extract_parent(archive: Path, parent: Path, root: Path = ROOT) -> None:
-    prefix = parent.resolve().relative_to(root.resolve()).as_posix() + "/"
-    with tarfile.open(archive) as tar:
-        members = [m for m in tar.getmembers() if m.name.startswith(prefix)]
-        if not members:
-            raise FileNotFoundError(f"{archive}: no members under {prefix}")
-        tar.extractall(root, members=members, filter="data")
-
-
 def _training_digests(parent: Path) -> set[bytes]:
-    seen: set[bytes] = set()
-    for name, _ in INPUTS.values():
-        for row in iter_jsonl(parent / name):
-            for field in TEXT_FIELDS:
-                if field in row:
-                    seen.add(_digest(row[field]))
-            for negative in row.get("negatives", ()):
-                seen.add(_digest(negative))
-    return seen
+    return {
+        _digest(text)
+        for name, _ in INPUTS.values()
+        for row in iter_jsonl(parent / name)
+        for text in (*(row[f] for f in TEXT_FIELDS if f in row), *row.get("negatives", ()))
+    }
 
 
 def build_distill_corpus(
@@ -121,10 +161,11 @@ def build_distill_corpus(
         raise ValueError(f"{label}: source label already present in {parent}")
 
     corpus_manifest_path = corpus_dir / "manifest.json"
-    corpus_manifest = json.loads(corpus_manifest_path.read_bytes())
-    license_name = corpus_manifest["license"]
-    if license_name not in parent_manifest["allowed_licenses"]:
-        raise ValueError(f"{corpus_manifest_path}: license {license_name} not allowed")
+    corpus_manifest = read_json(corpus_manifest_path)
+    if corpus_manifest["license"] not in parent_manifest["allowed_licenses"]:
+        raise ValueError(
+            f"{corpus_manifest_path}: license {corpus_manifest['license']} not allowed"
+        )
     documents = corpus_dir / "documents.jsonl"
     documents_sha256 = sha256_file(documents)
     if documents_sha256 != corpus_manifest["files"]["documents.jsonl"]["sha256"]:
@@ -136,8 +177,7 @@ def build_distill_corpus(
         for line in inp:
             if line.strip():
                 doc_id = json.loads(line)["id"]
-                key = hashlib.sha256(f"{seed}:{doc_id}".encode()).digest()
-                order.append((key, doc_id, offset))
+                order.append((hash_key(seed, doc_id), doc_id, offset))
             offset += len(line)
     order.sort()
 
@@ -162,10 +202,10 @@ def build_distill_corpus(
                 excluded["too_long"] += 1
             elif (hit := index.match(text)) is not None:
                 excluded[f"eval_{hit['match_type']}"] += 1
-            elif (digest := _digest(text)) in seen:
+            elif (dig := _digest(text)) in seen:
                 excluded["duplicate_text"] += 1
             else:
-                seen.add(digest)
+                seen.add(dig)
                 added.append(
                     {
                         "id": f"{label}:{doc_id}",
@@ -178,15 +218,7 @@ def build_distill_corpus(
         raise ValueError(f"only {len(added)} clean passages available; {passages} requested")
 
     manifest = json.loads(json.dumps(parent_manifest))
-    try:
-        manifest_ref = corpus_manifest_path.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
-        manifest_ref = str(corpus_manifest_path.resolve())
-    manifest["source_licenses"][label] = {
-        "license": license_name,
-        "manifest": manifest_ref,
-        "sha256": sha256_file(corpus_manifest_path),
-    }
+    manifest["source_licenses"][label] = manifest_ref(corpus_manifest_path, root)
     manifest["distill_expansion"] = {
         "parent": parent.name,
         "parent_manifest_sha256": sha256_file(parent / "manifest.json"),
@@ -209,9 +241,8 @@ def build_distill_corpus(
     with TemporaryDirectory(prefix=".distill-corpus-", dir=output.parent) as temporary:
         staged = Path(temporary)
         for path in sorted(parent.iterdir()):
-            if path.is_file() and path.name not in {DISTILL, "manifest.json"}:
+            if path.is_file() and path.name != "manifest.json":
                 shutil.copy2(path, staged / path.name)
-        shutil.copyfile(parent / DISTILL, staged / DISTILL)
         with (staged / DISTILL).open("ab") as out:
             for row in added:
                 out.write(
@@ -234,12 +265,6 @@ def build_distill_corpus(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parent", type=Path, default=DEFAULT_PARENT)
-    parser.add_argument(
-        "--parent-manifest-sha256",
-        default=DEFAULT_PARENT_SHA256,
-        help="expected sha256 of the parent manifest.json ('' to skip)",
-    )
-    parser.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--miracl-passages", type=int, required=True)
     parser.add_argument("--seed", type=int, default=0)
@@ -254,19 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        if not args.parent.is_dir():
-            extract_parent(args.archive, args.parent)
-        actual = sha256_file(args.parent / "manifest.json")
-        if args.parent_manifest_sha256 and actual != args.parent_manifest_sha256:
-            raise ValueError(f"{args.parent}/manifest.json sha256 {actual} is not expected")
-        index = build_eval_index(args.sources_dir, require_complete=True)
-        wands = args.sources_dir / "wands-en"
-        index_wands_holdout(
-            index,
-            iter_jsonl(args.wands_eval_queries),
-            iter_jsonl(wands / "qrels.jsonl"),
-            iter_jsonl(wands / "documents.jsonl"),
-        )
+        index = load_eval_index_with_wands(args.sources_dir, args.wands_eval_queries)
         manifest = build_distill_corpus(
             args.parent,
             args.output,

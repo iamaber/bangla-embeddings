@@ -4,19 +4,16 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from scripts.check_leakage import (  # noqa: E402
     MIN_CONTAINMENT,
     MIN_SHARED_SHINGLES,
@@ -26,8 +23,18 @@ from scripts.check_leakage import (  # noqa: E402
     canonicalize,
     index_wands_holdout,
 )
-from scripts.common import DATA_DIR, DATA_SOURCES, sha256_file, write_jsonl, write_manifest  # noqa: E402
-from scripts.generate_banglish_views import generate_training_views, iter_jsonl  # noqa: E402
+from scripts.common import (  # noqa: E402
+    BENGALI_RE,
+    DATA_DIR,
+    DATA_SOURCES,
+    hash_order,
+    iter_jsonl,
+    read_json,
+    sha256_file,
+    write_jsonl,
+    write_manifest,
+)
+from scripts.generate_banglish_views import generate_training_views  # noqa: E402
 
 REQUIRED = (
     "wands-en",
@@ -37,13 +44,15 @@ REQUIRED = (
     "wikipedia-bn",
     "tatoeba-bn-en",
 )
-OPTIONAL = (
-    "dakshina-bn-dev",
-    "banglatlit-bn-train",
-    "banglatlit-pt",
-    "bnsentmix-bn",
-    "tbolid-bn",
-)
+OPTIONAL = ("dakshina-bn-dev", "banglatlit-bn-train", "banglatlit-pt", "bnsentmix-bn")
+_DISTILL_KEYS = (
+    "input_rows dropped_exact dropped_shingle dropped_group_leakage "
+    "dropped_group_reserve dropped_leakage retained_rows output_rows"
+).split()
+_CONTRAST_KEYS = (
+    "input_rows dropped_id dropped_exact dropped_shingle dropped_group_leakage "
+    "dropped_no_clean_positive retained_rows output_rows"
+).split()
 
 
 def _source(root: Path, name: str) -> Path:
@@ -63,19 +72,18 @@ def _load(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
 
 
 def _text(row: dict[str, Any], key: str, path: Path) -> str:
-    value = row.get(key)
-    if not isinstance(value, str) or not value.strip():
+    val = row.get(key)
+    if not isinstance(val, str) or not val.strip():
         raise ValueError(f"{path}: row {row.get('id')!r} has no nonblank {key}")
-    return value
-
-
-def _hash_order(values: Iterable[str]) -> list[str]:
-    return sorted(values, key=lambda value: (hashlib.sha256(value.encode()).digest(), value))
+    return val
 
 
 def _match(index: EvalDenyIndex, text: str) -> str | None:
-    result = index.match(text)
-    return result["match_type"] if result else None
+    return res["match_type"] if (res := index.match(text)) else None
+
+
+def _pick_reason(reasons: set[str | None]) -> str | None:
+    return "exact" if "exact" in reasons else ("shingle" if "shingle" in reasons else None)
 
 
 def _safe_path(base: Path, relative: str, root: Path) -> Path:
@@ -85,11 +93,15 @@ def _safe_path(base: Path, relative: str, root: Path) -> Path:
     return path / "documents.jsonl" if path.is_dir() else path
 
 
-def _manifest(path: Path) -> dict[str, Any]:
-    manifest = path / "manifest.json"
-    if not manifest.is_file():
-        raise FileNotFoundError(f"Missing staged manifest: {manifest}")
-    return json.loads(manifest.read_text(encoding="utf-8"))
+def _dedup_negs(texts: list[str], seen: set[str], limit: int = 4) -> list[str]:
+    out: list[str] = []
+    for text in texts:
+        if (c := canonicalize(text)) not in seen:
+            seen.add(c)
+            out.append(text)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def build_training_splits(
@@ -102,25 +114,22 @@ def build_training_splits(
     sources_dir, output_dir = sources_dir.resolve(), output_dir.resolve()
     if output_dir == sources_dir or output_dir.is_relative_to(sources_dir):
         raise ValueError("output_dir must be outside sources_dir")
-    paths = {name: _source(sources_dir, name) for name in REQUIRED}
-    missing = [name for name, path in paths.items() if not path.is_dir()]
-    if missing:
+
+    paths = {n: _source(sources_dir, n) for n in REQUIRED}
+    if missing := [n for n, p in paths.items() if not p.is_dir()]:
         raise FileNotFoundError(f"Missing required staged sources: {', '.join(missing)}")
-    paths.update(
-        {
-            name: _source(sources_dir, name)
-            for name in OPTIONAL
-            if _source(sources_dir, name).is_dir()
-        }
-    )
-    manifests = {name: _manifest(path) for name, path in paths.items()}
+    paths |= {n: p for n in OPTIONAL if (p := _source(sources_dir, n)).is_dir()}
+    manifests = {}
+    for n, p in paths.items():
+        if not (m := p / "manifest.json").is_file():
+            raise FileNotFoundError(f"Missing staged manifest: {m}")
+        manifests[n] = read_json(m)
 
     wdir = paths["wands-en"]
     wqueries, wmap = _load(wdir / "queries.jsonl")
     wdocs, docmap = _load(wdir / "documents.jsonl")
     wrels = list(iter_jsonl(wdir / "qrels.jsonl"))
-    wids = set(wmap)
-    pairs_seen: set[tuple[str, str]] = set()
+    wids, pairs_seen = set(wmap), set()
     for rel in wrels:
         key = (str(rel.get("query_id", "")), str(rel.get("document_id", "")))
         if (
@@ -131,64 +140,62 @@ def build_training_splits(
         ):
             raise ValueError(f"wands-en: invalid, duplicate, or dangling qrel {key}")
         pairs_seen.add(key)
-    eval_ids = set(_hash_order(wids)[: len(wids) // 5])
+    eval_ids = set(hash_order(wids)[: len(wids) // 5])
     train_ids = wids - eval_ids
-    wmap_text = {qid: _text(row, "text", wdir / "queries.jsonl") for qid, row in wmap.items()}
-    for row in wdocs:
-        _text(row, "text", wdir / "documents.jsonl")
+    wmap_text = {q: _text(r, "text", wdir / "queries.jsonl") for q, r in wmap.items()}
+    for r in wdocs:
+        _text(r, "text", wdir / "documents.jsonl")
 
     index = build_eval_index(sources_dir=sources_dir, require_complete=True)
-    index_wands_holdout(index, (row for row in wqueries if row["id"] in eval_ids), wrels, wdocs)
+    index_wands_holdout(index, (r for r in wqueries if r["id"] in eval_ids), wrels, wdocs)
     deny_ids = {
-        item.record_id
-        for item in index.items
-        if item.kind in {"query", "query_latn", "pair_bn", "pair_banglish"}
+        i.record_id
+        for i in index.items
+        if i.kind in {"query", "query_latn", "pair_bn", "pair_banglish"}
     }
 
-    temp_parent = output_dir.parent
-    temp_parent.mkdir(parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=".prepared-", dir=temp_parent))
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".prepared-", dir=output_dir.parent))
     output_dir.mkdir(parents=True, exist_ok=True)
     files: dict[str, Any] = {}
     dist_stats: dict[str, Counter[str]] = {}
-    grouped_sources = {
-        "wikipedia-bn": paths["wikipedia-bn"] / "documents.jsonl",
-        "ecomreviews-bd": paths["ecomreviews-bd"] / "reviews.jsonl",
-    }
-    for name in ("banglatlit-pt", "bnsentmix-bn", "tbolid-bn"):
-        if name in paths:
-            grouped_sources[name] = paths[name] / "documents.jsonl"
-    group_of: dict[str, dict[str, str]] = {}
-    leaked_groups: dict[str, dict[str, str]] = {}
-    direct_leaks: dict[str, dict[str, str]] = {}
-    reserved_groups: dict[str, set[str]] = {}
+    ecom_groups = 0
+
     try:
         for split, ids in (("wands_train", train_ids), ("wands_eval", eval_ids)):
-            rows = [row for row in wqueries if row["id"] in ids]
-            rels = [row for row in wrels if row["query_id"] in ids]
             files[f"wands_split/{split}/queries.jsonl"] = write_jsonl(
-                staged / "wands_split" / split / "queries.jsonl", rows
+                staged / "wands_split" / split / "queries.jsonl",
+                [r for r in wqueries if r["id"] in ids],
             )
             files[f"wands_split/{split}/qrels.jsonl"] = write_jsonl(
-                staged / "wands_split" / split / "qrels.jsonl", rels
+                staged / "wands_split" / split / "qrels.jsonl",
+                [r for r in wrels if r["query_id"] in ids],
             )
 
-        for name, path in grouped_sources.items():
-            group_map: dict[str, str] = {}
-            bad: dict[str, str] = {}
-            direct: dict[str, str] = {}
-            for row in iter_jsonl(path):
+        distill: list[dict[str, str]] = []
+        grouped = {
+            "wikipedia-bn": paths["wikipedia-bn"] / "documents.jsonl",
+            "ecomreviews-bd": paths["ecomreviews-bd"] / "reviews.jsonl",
+            **{
+                n: paths[n] / "documents.jsonl"
+                for n in ("banglatlit-pt", "bnsentmix-bn")
+                if n in paths
+            },
+        }
+        for name, path in grouped.items():
+            gmap, bad, direct = {}, {}, {}
+            rows = list(iter_jsonl(path))
+            for row in rows:
                 rid = str(row.get("id", ""))
-                if not rid or rid in group_map:
+                if not rid or rid in gmap:
                     raise ValueError(f"{path}: missing or duplicate id {rid!r}")
                 text = _text(row, "text", path)
                 group = str(
                     (row.get("product_group") if name == "ecomreviews-bd" else row.get("group"))
                     or rid
                 )
-                group_map[rid] = group
-                reason = _match(index, text)
-                if reason:
+                gmap[rid] = group
+                if reason := _match(index, text):
                     direct[rid] = reason
                 if (
                     name == "wikipedia-bn"
@@ -198,230 +205,148 @@ def build_training_splits(
                     reason = reason or "article"
                 if reason and group not in bad:
                     bad[group] = reason
-            group_of[name], leaked_groups[name], direct_leaks[name] = group_map, bad, direct
+            ug = set(gmap.values())
             if name == "ecomreviews-bd":
-                unique_groups = set(group_map.values())
-                reserved_groups[name] = set(_hash_order(unique_groups)[: len(unique_groups) // 5])
-            else:
-                reserved_groups[name] = set()
-
-        distill: list[dict[str, str]] = []
-        for name, path in grouped_sources.items():
-            stats = Counter(
-                input_rows=0,
-                dropped_exact=0,
-                dropped_shingle=0,
-                dropped_group_leakage=0,
-                dropped_group_reserve=0,
-                dropped_leakage=0,
-                retained_rows=0,
-                output_rows=0,
-            )
-            dist_stats[name] = stats
-            for row in iter_jsonl(path):
-                stats["input_rows"] += 1
-                rid = str(row["id"])
-                group = group_of[name][rid]
-                reason = leaked_groups[name].get(group)
-                direct_reason = direct_leaks[name].get(rid)
-                if reason and direct_reason == "exact":
-                    stats["dropped_exact"] += 1
-                elif reason and direct_reason == "shingle":
-                    stats["dropped_shingle"] += 1
+                ecom_groups = len(ug)
+            reserved = set(hash_order(ug)[: len(ug) // 5]) if name == "ecomreviews-bd" else set()
+            st = dist_stats[name] = Counter(dict.fromkeys(_DISTILL_KEYS, 0))
+            for row in rows:
+                st["input_rows"] += 1
+                rid, group = str(row["id"]), gmap[str(row["id"])]
+                reason, dreason = bad.get(group), direct.get(rid)
+                if reason and dreason in ("exact", "shingle"):
+                    st[f"dropped_{dreason}"] += 1
                 elif reason:
-                    stats["dropped_group_leakage"] += 1
-                elif group in reserved_groups[name]:
-                    stats["dropped_group_reserve"] += 1
+                    st["dropped_group_leakage"] += 1
+                elif group in reserved:
+                    st["dropped_group_reserve"] += 1
                 else:
-                    stats["retained_rows"] += 1
-                    example = {"id": f"{name}:{rid}", "text": row["text"], "source": name}
+                    st["retained_rows"] += 1
+                    ex = {"id": f"{name}:{rid}", "text": row["text"], "source": name}
                     if name == "wikipedia-bn" and group.startswith("wiki-bn:"):
-                        example["article_id"] = group.split(":", 1)[1]
-                    distill.append(example)
-            stats["dropped_leakage"] = (
-                stats["dropped_exact"] + stats["dropped_shingle"] + stats["dropped_group_leakage"]
+                        ex["article_id"] = group.split(":", 1)[1]
+                    distill.append(ex)
+            st["dropped_leakage"] = (
+                st["dropped_exact"] + st["dropped_shingle"] + st["dropped_group_leakage"]
             )
-            stats["output_rows"] = sum(row["source"] == name for row in distill)
+            st["output_rows"] = st["retained_rows"]
 
-        ungrouped = [("openslr53-bn", paths["openslr53-bn"] / "transcripts.jsonl", "text")]
-        for name in ("banglatlit-pt", "bnsentmix-bn", "tbolid-bn"):
-            if name in paths and name not in grouped_sources:
-                ungrouped.append((name, paths[name] / "documents.jsonl", "text"))
-        for name, path, key in ungrouped:
-            stats = Counter(
-                input_rows=0,
-                dropped_exact=0,
-                dropped_shingle=0,
-                dropped_group_leakage=0,
-                dropped_group_reserve=0,
-                dropped_leakage=0,
-                retained_rows=0,
-                output_rows=0,
-            )
-            dist_stats[name] = stats
+        tat_p = paths["tatoeba-bn-en"] / "pairs.jsonl"
+        for name, path, extractor in (
+            (
+                "openslr53-bn",
+                paths["openslr53-bn"] / "transcripts.jsonl",
+                lambda r, p: [(f"openslr53-bn:{r['id']}", _text(r, "text", p))],
+            ),
+            (
+                "tatoeba-bn-en",
+                tat_p,
+                lambda r, p: [
+                    (f"tatoeba-bn-en:{r['id']}:bn", _text(r, "bn", p)),
+                    (f"tatoeba-bn-en:{r['id']}:en", _text(r, "en", p)),
+                ],
+            ),
+        ):
+            st = dist_stats[name] = Counter(dict.fromkeys(_DISTILL_KEYS, 0))
             for row in iter_jsonl(path):
-                stats["input_rows"] += 1
-                text = _text(row, key, path)
-                reason = _match(index, text)
-                if reason:
-                    stats[f"dropped_{reason}"] += 1
+                st["input_rows"] += 1
+                items = extractor(row, path)
+                if reason := _pick_reason({_match(index, text) for _, text in items}):
+                    st[f"dropped_{reason}"] += 1
                 else:
-                    stats["retained_rows"] += 1
-                    distill.append({"id": f"{name}:{row['id']}", "text": text, "source": name})
-            stats["dropped_leakage"] = stats["dropped_exact"] + stats["dropped_shingle"]
-            stats["output_rows"] = sum(row["source"] == name for row in distill)
-
-        tatoeba_path = paths["tatoeba-bn-en"] / "pairs.jsonl"
-        tatoeba_pairs = []
-        tstats = Counter(
-            input_rows=0,
-            dropped_exact=0,
-            dropped_shingle=0,
-            dropped_group_leakage=0,
-            dropped_group_reserve=0,
-            dropped_leakage=0,
-            retained_rows=0,
-            output_rows=0,
-        )
-        for row in iter_jsonl(tatoeba_path):
-            tstats["input_rows"] += 1
-            bn, en = _text(row, "bn", tatoeba_path), _text(row, "en", tatoeba_path)
-            reasons = (_match(index, bn), _match(index, en))
-            reason = "exact" if "exact" in reasons else "shingle" if "shingle" in reasons else None
-            if reason:
-                tstats[f"dropped_{reason}"] += 1
-            else:
-                tatoeba_pairs.append(row)
-                tstats["retained_rows"] += 1
-                distill.extend(
-                    (
-                        {
-                            "id": f"tatoeba-bn-en:{row['id']}:bn",
-                            "text": bn,
-                            "source": "tatoeba-bn-en",
-                        },
-                        {
-                            "id": f"tatoeba-bn-en:{row['id']}:en",
-                            "text": en,
-                            "source": "tatoeba-bn-en",
-                        },
-                    )
-                )
-        tstats["dropped_leakage"] = tstats["dropped_exact"] + tstats["dropped_shingle"]
-        tstats["output_rows"] = 2 * len(tatoeba_pairs)
-        dist_stats["tatoeba-bn-en"] = tstats
+                    st["retained_rows"] += 1
+                    distill.extend({"id": rid, "text": text, "source": name} for rid, text in items)
+            st["dropped_leakage"] = st["dropped_exact"] + st["dropped_shingle"]
+            st["output_rows"] = st["retained_rows"] * (2 if name == "tatoeba-bn-en" else 1)
         files["distill_corpus.jsonl"] = write_jsonl(staged / "distill_corpus.jsonl", distill)
 
         contrast: list[dict[str, Any]] = []
         contrast_stats: dict[str, dict[str, Any]] = {}
         parallel: list[dict[str, str]] = []
 
-        def append_record(
-            source: str,
+        def add_c(
+            src: str,
             qid: str,
-            query: str,
+            q: str,
             lang: str,
-            positive: str,
-            negatives: list[str],
+            pos: str,
+            negs: list[str],
             view: str,
             *,
-            article_id: str | None = None,
+            art: str | None = None,
         ) -> None:
-            record = {
-                "id": f"{source}:{qid}:{view}",
-                "query": query,
-                "positive": positive,
-                "negatives": negatives,
-                "lang": lang,
-                "source": source,
-            }
-            if article_id is not None:
-                record["article_id"] = article_id
-            contrast.append(record)
+            contrast.append(
+                {
+                    "id": f"{src}:{qid}:{view}",
+                    "query": q,
+                    "positive": pos,
+                    "negatives": negs,
+                    "lang": lang,
+                    "source": src,
+                    **({"article_id": art} if art is not None else {}),
+                }
+            )
 
         miracl = paths["miracl-bn-train"]
-        mmanifest = manifests["miracl-bn-train"]
-        corpus = _safe_path(miracl, str(mmanifest.get("corpus_source", ".")), sources_dir)
+        corpus = _safe_path(
+            miracl, str(manifests["miracl-bn-train"].get("corpus_source", ".")), sources_dir
+        )
         if not corpus.is_file():
             raise FileNotFoundError(corpus)
         mq, mqmap = _load(miracl / "queries.jsonl")
-        mrels = list(iter_jsonl(miracl / "qrels.jsonl"))
         m_by_q: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        needed: set[str] = set()
-        seen_judgments: set[tuple[str, str]] = set()
-        for rel in mrels:
-            qid, did, grade = (
+        needed, seen_j = set(), set()
+        for rel in iter_jsonl(miracl / "qrels.jsonl"):
+            qid, did, g = (
                 str(rel.get("query_id", "")),
                 str(rel.get("document_id", "")),
                 rel.get("grade"),
             )
-            if (
-                qid not in mqmap
-                or not did
-                or type(grade) is not int
-                or (qid, did) in seen_judgments
-            ):
+            if qid not in mqmap or not did or type(g) is not int or (qid, did) in seen_j:
                 raise ValueError("miracl-bn-train: invalid, duplicate, or dangling qrel")
-            seen_judgments.add((qid, did))
-            m_by_q[qid].append((did, grade))
+            seen_j.add((qid, did))
+            m_by_q[qid].append((did, g))
             needed.add(did)
-        mdocs = {
-            row["id"]: _text(row, "text", corpus)
-            for row in iter_jsonl(corpus)
-            if row["id"] in needed
-        }
-        if needed - mdocs.keys():
-            raise ValueError(
-                f"miracl-bn-train: missing judged documents {sorted(needed - mdocs.keys())[:5]}"
-            )
-        article_bad: set[str] = set()
-        doc_stats = Counter(dropped_exact=0, dropped_shingle=0, dropped_article_leakage=0)
-        for did, text in mdocs.items():
-            article = did.split("#", 1)[0]
-            reason = _match(index, text)
-            if article in index.held_out_articles:
-                article_bad.add(article)
-                doc_stats["dropped_article_leakage"] += 1
-            elif reason:
-                article_bad.add(article)
-                doc_stats[f"dropped_{reason}"] += 1
-        mstats = Counter(
-            input_rows=0,
-            dropped_id=0,
-            dropped_exact=0,
-            dropped_shingle=0,
-            dropped_group_leakage=0,
-            dropped_no_clean_positive=0,
-            retained_rows=0,
-            output_rows=0,
+        mdocs = {r["id"]: _text(r, "text", corpus) for r in iter_jsonl(corpus) if r["id"] in needed}
+        if miss := needed - mdocs.keys():
+            raise ValueError(f"miracl-bn-train: missing judged documents {sorted(miss)[:5]}")
+        art_bad, doc_st = (
+            set(),
+            Counter(dropped_exact=0, dropped_shingle=0, dropped_article_leakage=0),
         )
+        for did, text in mdocs.items():
+            art = did.partition("#")[0]
+            if art in index.held_out_articles:
+                art_bad.add(art)
+                doc_st["dropped_article_leakage"] += 1
+            elif reason := _match(index, text):
+                art_bad.add(art)
+                doc_st[f"dropped_{reason}"] += 1
+
+        mst = Counter(dict.fromkeys(_CONTRAST_KEYS, 0))
         vst = Counter(dropped_exact=0, dropped_shingle=0, deduplicated=0, retained=0)
         for row in mq:
             qid, query = row["id"], _text(row, "text", miracl / "queries.jsonl")
-            mstats["input_rows"] += 1
+            mst["input_rows"] += 1
             if qid in deny_ids:
-                mstats["dropped_id"] += 1
+                mst["dropped_id"] += 1
                 continue
-            reason = _match(index, query)
-            if reason:
-                mstats[f"dropped_{reason}"] += 1
+            if reason := _match(index, query):
+                mst[f"dropped_{reason}"] += 1
                 continue
-            accepted_views: list[tuple[str, str]] = []
-            if any("\u0980" <= char <= "\u09ff" for char in query):
-                views = generate_training_views(query, 0, qid, deny_ids)
-                seen_views = {canonicalize(query)}
-                for style, view in views.items():
-                    canon = canonicalize(view)
-                    if not canon or canon in seen_views:
+            views_ok = []
+            if BENGALI_RE.search(query):
+                seen_v = {canonicalize(query)}
+                for style, view in generate_training_views(query, 0, qid, deny_ids).items():
+                    if not (canon := canonicalize(view)) or canon in seen_v:
                         vst["deduplicated"] += 1
                         continue
-                    seen_views.add(canon)
-                    view_reason = _match(index, view)
-                    if view_reason:
-                        vst[f"dropped_{view_reason}"] += 1
+                    seen_v.add(canon)
+                    if vr := _match(index, view):
+                        vst[f"dropped_{vr}"] += 1
                         continue
                     vst["retained"] += 1
-                    accepted_views.append((style, view))
+                    views_ok.append((style, view))
                     parallel.append(
                         {
                             "id": f"miracl-bn-train:{qid}:{style}",
@@ -430,242 +355,199 @@ def build_training_splits(
                             "source": "miracl-bn-train",
                         }
                     )
-            relevant = [
-                (did, grade, mdocs[did])
-                for did, grade in m_by_q[qid]
-                if did.split("#", 1)[0] not in article_bad
+            rel_docs = [
+                (d, g, mdocs[d]) for d, g in m_by_q[qid] if d.partition("#")[0] not in art_bad
             ]
-            positives = [(did, text) for did, grade, text in relevant if grade > 0]
+            positives = [(d, t) for d, g, t in rel_docs if g > 0]
             if not positives:
-                mstats["dropped_no_clean_positive"] += 1
+                mst["dropped_no_clean_positive"] += 1
                 continue
-            negatives = []
-            seen_negative: set[str] = set()
-            positive_canon = {canonicalize(text) for _, text in positives}
-            for _did, grade, text in sorted(relevant):
-                canon = canonicalize(text)
-                if grade == 0 and canon not in positive_canon and canon not in seen_negative:
-                    negatives.append(text)
-                    seen_negative.add(canon)
-            mstats["retained_rows"] += 1
+            negs = _dedup_negs(
+                [t for _, g, t in sorted(rel_docs) if g == 0],
+                {canonicalize(t) for _, t in positives},
+            )
+            mst["retained_rows"] += 1
             before = len(contrast)
             for did, text in positives:
-                append_record(
-                    "miracl-bn-train",
-                    qid,
-                    query,
-                    "bn",
-                    text,
-                    negatives[:4],
-                    f"native:{did}",
-                    article_id=did.partition("#")[0],
-                )
-            for style, view in accepted_views:
-                for did, text in positives:
-                    append_record(
+                art = did.partition("#")[0]
+                add_c("miracl-bn-train", qid, query, "bn", text, negs, f"native:{did}", art=art)
+                for style, view in views_ok:
+                    add_c(
                         "miracl-bn-train",
                         qid,
                         view,
                         "banglish",
                         text,
-                        negatives[:4],
+                        negs,
                         f"{style}:{did}",
-                        article_id=did.partition("#")[0],
+                        art=art,
                     )
-            mstats["output_rows"] += len(contrast) - before
+            mst["output_rows"] += len(contrast) - before
         contrast_stats["miracl-bn-train"] = {
-            **mstats,
+            **mst,
             "synthetic_views": vst,
-            "judged_documents": doc_stats,
+            "judged_documents": doc_st,
         }
 
-        w_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for rel in wrels:
-            if rel["query_id"] in train_ids:
-                w_by_q[rel["query_id"]].append(rel)
-        wstats = Counter(
-            input_rows=0,
-            dropped_id=0,
-            dropped_exact=0,
-            dropped_shingle=0,
-            dropped_group_leakage=0,
-            dropped_no_clean_positive=0,
-            retained_rows=0,
-            output_rows=0,
-            capped_positives=0,
-            max_positives_per_query=wands_max_pos_per_query,
+        w_by_q, wdoc_st, w_bad = (
+            defaultdict(list),
+            Counter(dropped_exact=0, dropped_shingle=0, dropped_article_leakage=0),
+            set(),
         )
-        wdoc_stats = Counter(dropped_exact=0, dropped_shingle=0, dropped_article_leakage=0)
-        w_bad: set[str] = set()
         for rel in wrels:
-            did = rel["document_id"]
             if rel["query_id"] not in train_ids:
                 continue
-            reason = _match(index, _text(docmap[did], "text", wdir / "documents.jsonl"))
-            if reason:
-                w_bad.add(did)
-                wdoc_stats[f"dropped_{reason}"] += 1
+            w_by_q[rel["query_id"]].append(rel)
+            if reason := _match(index, docmap[rel["document_id"]]["text"]):
+                w_bad.add(rel["document_id"])
+                wdoc_st[f"dropped_{reason}"] += 1
+        wst = Counter(
+            dict.fromkeys(_CONTRAST_KEYS, 0)
+            | {"capped_positives": 0, "max_positives_per_query": wands_max_pos_per_query}
+        )
         for qid in sorted(train_ids):
-            wstats["input_rows"] += 1
+            wst["input_rows"] += 1
             query = wmap_text[qid]
-            reason = _match(index, query)
-            if reason:
-                wstats[f"dropped_{reason}"] += 1
+            if reason := _match(index, query):
+                wst[f"dropped_{reason}"] += 1
                 continue
-            rels = [rel for rel in w_by_q[qid] if rel["document_id"] not in w_bad]
-            positives = sorted(
-                (rel for rel in rels if rel["grade"] > 0),
-                key=lambda rel: (-rel["grade"], rel["document_id"]),
+            rels = [r for r in w_by_q[qid] if r["document_id"] not in w_bad]
+            pos_rels = sorted(
+                (r for r in rels if r["grade"] > 0), key=lambda r: (-r["grade"], r["document_id"])
             )
-            negatives = [rel for rel in rels if rel["grade"] == 0]
-            if not positives:
-                wstats["dropped_no_clean_positive"] += 1
+            if not pos_rels:
+                wst["dropped_no_clean_positive"] += 1
                 continue
-            wstats["capped_positives"] += max(0, len(positives) - wands_max_pos_per_query)
-            positives = positives[:wands_max_pos_per_query]
+            wst["capped_positives"] += max(0, len(pos_rels) - wands_max_pos_per_query)
+            pos_rels = pos_rels[:wands_max_pos_per_query]
             neg_texts = [
-                _text(docmap[r["document_id"]], "text", wdir / "documents.jsonl")
-                for r in sorted(negatives, key=lambda r: r["document_id"])[:4]
+                docmap[r["document_id"]]["text"]
+                for r in sorted(
+                    (r for r in rels if r["grade"] == 0), key=lambda r: r["document_id"]
+                )
             ]
-            for rel in positives:
-                append_record(
+            negs = _dedup_negs(
+                neg_texts, {canonicalize(docmap[r["document_id"]]["text"]) for r in pos_rels}
+            )
+            for r in pos_rels:
+                add_c(
                     "wands_train",
                     qid,
                     query,
                     "en",
-                    _text(docmap[rel["document_id"]], "text", wdir / "documents.jsonl"),
-                    neg_texts,
-                    f"native:{rel['document_id']}",
+                    docmap[r["document_id"]]["text"],
+                    negs,
+                    f"native:{r['document_id']}",
                 )
-            wstats["retained_rows"] += 1
-            wstats["output_rows"] += len(positives)
-        contrast_stats["wands_train"] = {**wstats, "judged_documents": wdoc_stats}
+            wst["retained_rows"] += 1
+            wst["output_rows"] += len(pos_rels)
+        contrast_stats["wands_train"] = {**wst, "judged_documents": wdoc_st}
 
-        pair_sources = (
+        for src, path, other, qlangs in (
             (
                 "dakshina-bn-dev",
                 paths.get("dakshina-bn-dev", Path("/missing")) / "pairs.jsonl",
                 "banglish",
                 ("banglish", "bn"),
             ),
-            ("tatoeba-bn-en", tatoeba_path, "en", ("bn", "en")),
+            ("tatoeba-bn-en", tat_p, "en", ("bn", "en")),
             (
                 "banglatlit-bn-train",
                 paths.get("banglatlit-bn-train", Path("/missing")) / "pairs.jsonl",
                 "banglish",
                 ("banglish",),
             ),
-        )
-        for source, path, other, query_langs in pair_sources:
+        ):
             if not path.is_file():
                 continue
-            stats = Counter(
-                input_rows=0,
-                dropped_id=0,
-                dropped_exact=0,
-                dropped_shingle=0,
-                dropped_group_leakage=0,
-                dropped_no_clean_positive=0,
-                retained_rows=0,
-                output_rows=0,
-            )
-            contrast_stats[source] = stats
+            st = contrast_stats[src] = Counter(dict.fromkeys(_CONTRAST_KEYS, 0))
             for row in iter_jsonl(path):
-                stats["input_rows"] += 1
+                st["input_rows"] += 1
                 qid = str(row["id"])
                 if qid in deny_ids:
-                    stats["dropped_id"] += 1
+                    st["dropped_id"] += 1
                     continue
                 texts = {"bn": _text(row, "bn", path), other: _text(row, other, path)}
-                reasons = {_match(index, text) for text in texts.values()}
-                reason = (
-                    "exact" if "exact" in reasons else "shingle" if "shingle" in reasons else None
-                )
-                if reason:
-                    stats[f"dropped_{reason}"] += 1
+                if reason := _pick_reason({_match(index, t) for t in texts.values()}):
+                    st[f"dropped_{reason}"] += 1
                     continue
-                stats["retained_rows"] += 1
-                for lang in query_langs:
-                    contrast.append(
-                        {
-                            "id": f"{source}:{qid}:{lang}",
-                            "query": texts[lang],
-                            "positive": texts[other if lang == "bn" else "bn"],
-                            "negatives": [],
-                            "lang": lang,
-                            "source": source,
-                        }
+                st["retained_rows"] += 1
+                for lang in qlangs:
+                    add_c(
+                        src,
+                        qid,
+                        texts[lang],
+                        lang,
+                        texts[other if lang == "bn" else "bn"],
+                        [],
+                        lang,
                     )
-                stats["output_rows"] += len(query_langs)
+                st["output_rows"] += len(qlangs)
                 parallel.append(
                     {
-                        "id": f"{source}:{qid}",
+                        "id": f"{src}:{qid}",
                         "source_text": texts[other],
                         "target_text": texts["bn"],
-                        "source": source,
+                        "source": src,
                     }
                 )
+
         files["contrastive_train.jsonl"] = write_jsonl(staged / "contrastive_train.jsonl", contrast)
         files["parallel_distill.jsonl"] = write_jsonl(staged / "parallel_distill.jsonl", parallel)
 
-        source_meta = {}
-        for name, path in paths.items():
-            meta = manifests[name]
-            source_meta[name] = {
-                "manifest_sha256": sha256_file(path / "manifest.json"),
-                "source": meta.get("source"),
-                "license": meta.get("license"),
-                "split": meta.get("split"),
-                "inputs": meta.get("inputs", []),
-                "consumed_files": {
-                    str(file.relative_to(path)): {"sha256": sha256_file(file)}
-                    for file in path.rglob("*.jsonl")
-                    if file.is_file()
-                },
-            }
-        ecom_groups = set(group_of["ecomreviews-bd"].values())
         manifest = {
             "seed": 0,
-            "sources": source_meta,
+            "sources": {
+                n: {
+                    "manifest_sha256": sha256_file(p / "manifest.json"),
+                    "source": manifests[n].get("source"),
+                    "license": manifests[n].get("license"),
+                    "split": manifests[n].get("split"),
+                    "inputs": manifests[n].get("inputs", []),
+                    "consumed_files": {
+                        str(f.relative_to(p)): {"sha256": sha256_file(f)}
+                        for f in p.rglob("*.jsonl")
+                        if f.is_file()
+                    },
+                }
+                for n, p in paths.items()
+            },
             "eval_index": {
                 "items": len(index.items),
                 "wands_eval_only_relevant_docs": sum(
-                    item.kind == "eval_only_relevant_doc" for item in index.items
+                    i.kind == "eval_only_relevant_doc" for i in index.items
                 ),
                 "shingle_words": SHINGLE_WORDS,
                 "min_shared_shingles": MIN_SHARED_SHINGLES,
                 "min_containment": MIN_CONTAINMENT,
             },
-            "missing_optional_training_sources": [name for name in OPTIONAL if name not in paths],
+            "missing_optional_training_sources": [n for n in OPTIONAL if n not in paths],
             "wands_split": {
                 "rule": "ascending SHA-256 of UTF-8 query IDs; first floor(n/5) are eval",
                 "queries": len(wids),
                 "train_queries": len(train_ids),
                 "eval_queries": len(eval_ids),
-                "train_qrels": len([r for r in wrels if r["query_id"] in train_ids]),
-                "eval_qrels": len([r for r in wrels if r["query_id"] in eval_ids]),
-                "ecom_product_groups": len(ecom_groups),
+                "train_qrels": sum(r["query_id"] in train_ids for r in wrels),
+                "eval_qrels": sum(r["query_id"] in eval_ids for r in wrels),
+                "ecom_product_groups": ecom_groups,
             },
-            "distillation": {name: dict(stats) for name, stats in dist_stats.items()},
-            "contrastive": {name: dict(stats) for name, stats in contrast_stats.items()},
-            "parallel_distill": dict(sorted(Counter(row["source"] for row in parallel).items())),
+            "distillation": {n: dict(s) for n, s in dist_stats.items()},
+            "contrastive": {n: dict(s) for n, s in contrast_stats.items()},
+            "parallel_distill": dict(sorted(Counter(r["source"] for r in parallel).items())),
             "files": files,
         }
         write_manifest(staged / "manifest.json", manifest)
-        publish_data_then_manifests(staged, output_dir)
+        all_files = sorted(p for p in staged.rglob("*") if p.is_file())
+        for path in (
+            *(p for p in all_files if p.name != "manifest.json"),
+            *(p for p in all_files if p.name == "manifest.json"),
+        ):
+            target = output_dir / path.relative_to(staged)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(target)
         return manifest
     finally:
         shutil.rmtree(staged, ignore_errors=True)
-
-
-def publish_data_then_manifests(staged: Path, output_dir: Path) -> None:
-    files = sorted(path for path in staged.rglob("*") if path.is_file())
-    data = [path for path in files if path.name != "manifest.json"]
-    manifests = [path for path in files if path.name == "manifest.json"]
-    for path in (*data, *manifests):
-        target = output_dir / path.relative_to(staged)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        path.replace(target)
 
 
 def main(argv: list[str] | None = None) -> int:

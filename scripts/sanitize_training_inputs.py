@@ -10,17 +10,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.check_leakage import (  # noqa: E402
-    EvalDenyIndex,
-    build_eval_index,
-    index_wands_holdout,
+from scripts.check_leakage import EvalDenyIndex, load_eval_index_with_wands  # noqa: E402
+from scripts.common import (  # noqa: E402
+    DATA_DIR,
+    DATA_SOURCES,
+    iter_jsonl,
+    sha256_file,
+    write_jsonl,
+    write_manifest,
 )
-from scripts.common import DATA_DIR, DATA_SOURCES, sha256_file, write_jsonl, write_manifest  # noqa: E402
-from scripts.generate_banglish_views import iter_jsonl  # noqa: E402
 
 INPUTS = {
     "distill": ("distill_corpus.jsonl", ("text",)),
@@ -106,9 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{kind}", required=True, type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output-dir", type=Path)
-    mode.add_argument(
-        "--check", action="store_true", help="fail on any match without writing files"
-    )
+    mode.add_argument("--check", action="store_true", help="fail on any match without writing")
     parser.add_argument("--sources-dir", type=Path, default=DATA_SOURCES)
     parser.add_argument(
         "--wands-eval-queries",
@@ -117,24 +115,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        index = build_eval_index(args.sources_dir, require_complete=True)
-        wands = args.sources_dir / "wands-en"
-        held_queries = iter_jsonl(args.wands_eval_queries)
-        index_wands_holdout(
-            index,
-            held_queries,
-            iter_jsonl(wands / "qrels.jsonl"),
-            iter_jsonl(wands / "documents.jsonl"),
-        )
+        index = load_eval_index_with_wands(args.sources_dir, args.wands_eval_queries)
         result = sanitize({kind: getattr(args, kind) for kind in INPUTS}, index, args.output_dir)
     except (OSError, KeyError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return int(
         args.check
-        and any(
-            entry["removed_rows"] or entry["removed_negatives"]
-            for entry in result["inputs"].values()
-        )
+        and any(e["removed_rows"] or e["removed_negatives"] for e in result["inputs"].values())
     )
 
 
