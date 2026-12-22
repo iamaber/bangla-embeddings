@@ -151,7 +151,7 @@ def distillation_batch_loss(
     targets = [p + x for p, x in zip(prefixes, raw_targets, strict=True)]
     parallel = [i for i, r in enumerate(rows) if "source_text" in r]
     sources = [prefixes[i] + rows[i]["source_text"] for i in parallel]
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(device_type=torch.device(device).type, enabled=False):
         teacher_emb = encode_teachers(
             teachers,
             raw_targets,

@@ -225,6 +225,8 @@ def main(argv: list[str] | None = None) -> None:
     mined_added = 0
     if args.mine_k and selected:
         pool, corpus, pool_stats = load_mining_pool(args.sources_dir)
+        if not pool:
+            raise SystemExit("mining pool is empty")
         for query, texts in _relevant_texts_by_query(args.sources_dir, corpus).items():
             known_pos[query] |= texts
         del corpus
@@ -243,8 +245,7 @@ def main(argv: list[str] | None = None) -> None:
         queries = list(dict.fromkeys(rows[i]["query"] for i in selected))
         query_emb = encode(miner, miner_tok, queries, prefix=q_prefix, **enc_kw)
         del miner
-        if (mine_k := min(args.mine_k, len(pool))) < 1:
-            raise SystemExit("mining pool is empty")
+        mine_k = min(args.mine_k, len(pool))
         mined = {
             q: [pool[h] for h in hits]
             for begin in range(0, len(queries), 512)
@@ -371,6 +372,7 @@ def main(argv: list[str] | None = None) -> None:
             "sources": sorted(sources),
             "langs": sorted(langs),
             "scored_only": args.scored_only,
+            "max_rows": args.max_rows,
             "min_best_score": args.min_best_score,
         },
         "counts": {

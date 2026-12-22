@@ -112,6 +112,19 @@ def main(argv: list[str] | None = None) -> None:
         )
         teacher = teacher_info = None
         if stored_scores:
+            scored_count = (
+                data.scored_non_banglish_rows if args.teacher_skip_banglish else data.scored_rows
+            )
+            if scored_count == 0:
+                raise ValueError(
+                    "--teacher-scores stored found 0 eligible scored rows with negatives "
+                    f"in {args.train_data}"
+                )
+            print(
+                f"stored teacher scores: {scored_count}/{len(data)} eligible rows "
+                f"({100.0 * scored_count / len(data):.1f}%)",
+                flush=True,
+            )
             teacher_info = {
                 "scores": "stored",
                 "margin_mse_weight": args.margin_mse_weight,

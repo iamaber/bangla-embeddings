@@ -160,7 +160,10 @@ def test_sanitize_keeps_aligned_grades_and_teacher_scores(tmp_path: Path) -> Non
 
 
 def test_stored_mode_trains_tiny_student_and_handles_null_scores(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, single_thread_torch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    single_thread_torch,
 ) -> None:
     torch = single_thread_torch
     pytest.importorskip("transformers")
@@ -246,6 +249,7 @@ def test_stored_mode_trains_tiny_student_and_handles_null_scores(
             precision="fp32",
         )
     )
+    assert "stored teacher scores: 1/2 eligible rows (50.0%)" in capsys.readouterr().out
     assert read_json(out_dir / "training_manifest.json")["models"]["teacher"] == {
         "scores": "stored",
         "margin_mse_weight": 0.0,
@@ -255,6 +259,28 @@ def test_stored_mode_trains_tiny_student_and_handles_null_scores(
         "info_nce_weight": 0.5,
         "skip_banglish": False,
     }
+
+    # Stored mode must fail fast if zero rows have eligible stored scores.
+    no_scores = tmp_path / "unscored.jsonl"
+    write_jsonl(no_scores, [c_row("u1", "বাংলা প্রশ্ন", "সঠিক উত্তর", ["ভুল ১"])])
+    with pytest.raises(ValueError, match="0 eligible scored rows"):
+        train_student_contrastive.main(
+            cli_args(
+                output_dir=tmp_path / "out-empty",
+                train_data=no_scores,
+                student=student_dir,
+                teacher_scores="stored",
+                listwise_kd_weight=1.0,
+                max_negatives=2,
+                batch_size=1,
+                grad_accum_steps=1,
+                epochs=1,
+                max_steps=1,
+                max_length=16,
+                device="cpu",
+                precision="fp32",
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -408,7 +434,8 @@ def test_score_reranker_drops_failed_and_low_best_rows(
     )
     manifest = read_json(tmp_path / "scored.manifest.json")
     c = manifest["counts"]
-    assert not manifest["filters"]["scored_only"] and manifest["output"]["records"] == 3
+    assert not manifest["filters"]["scored_only"] and manifest["filters"]["max_rows"] is None
+    assert manifest["output"]["records"] == 3
     assert (
         c["rows_scored"],
         c["rows_passthrough"],
@@ -436,4 +463,62 @@ def test_score_reranker_drops_failed_and_low_best_rows(
         ],
     )
     pool, _, p_stats = score_reranker.load_mining_pool(sources)
-    assert pool == [long_clean] and p_stats["held_out_article"] == 1 and p_stats["deny_match"] >= 1
+    assert pool == [long_clean] and p_stats["held_out_article"] == 1 and p_stats["deny_match"] == 2
+
+    # Verify --mine-k > 0 mines from the pool, drops grades on mined negs, and records max_rows.
+    torch = pytest.importorskip("torch")
+    from scripts import train_teacher
+
+    miner_stub = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=2), eval=lambda: None
+    )
+    monkeypatch.setattr(
+        train_teacher, "load_hf", lambda *a, **k: (miner_stub, object(), {"model_id": "m"})
+    )
+    monkeypatch.setattr(
+        score_reranker,
+        "encode",
+        lambda m, tok, texts, **k: torch.ones((len(texts), 2), dtype=torch.float32),
+    )
+    score_map[("q-ok", long_clean)] = 3.0
+    mined_out = tmp_path / "mined.jsonl"
+    score_reranker.main(
+        cli_args(
+            input=inp,
+            output=mined_out,
+            sources="miracl-bn-train",
+            langs="bn",
+            mine_k=1,
+            max_rows=1,
+            sources_dir=sources,
+            device="cpu",
+        )
+    )
+    mined_rows = read_jsonl(mined_out)
+    assert mined_rows[0]["negatives"][0] == long_clean and "grades" not in mined_rows[0]
+    mined_m = read_json(tmp_path / "mined.manifest.json")
+    assert (
+        mined_m["counts"]["mined_candidates_added"] == 1
+        and mined_m["filters"]["max_rows"] == 1
+    )
+
+    # Empty mining pool exits before loading the miner model.
+    monkeypatch.setattr(
+        train_teacher,
+        "load_hf",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("miner must not load on empty pool")),
+    )
+    write_jsonl(c_path, [{"id": "hold-page#9", "text": long_clean}])
+    with pytest.raises(SystemExit, match="mining pool is empty"):
+        score_reranker.main(
+            cli_args(
+                input=inp,
+                output=tmp_path / "empty-mine.jsonl",
+                sources="miracl-bn-train",
+                langs="bn",
+                mine_k=1,
+                max_rows=1,
+                sources_dir=sources,
+                device="cpu",
+            )
+        )

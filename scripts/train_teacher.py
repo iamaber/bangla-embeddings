@@ -158,6 +158,8 @@ class JsonlData:
         self.digest, self.schema = hashlib.sha256(), schema
         self.sources: Counter[str] = Counter()
         self.langs: Counter[str] = Counter()
+        self.scored_rows = 0
+        self.scored_non_banglish_rows = 0
         source_codes: dict[str, int] = {}
         line_no = 0
         try:
@@ -211,6 +213,10 @@ class JsonlData:
                         )
                     if (pos_s is None) != (neg_s is None):
                         raise ValueError(f"{loc}: teacher_pos_score requires teacher_neg_scores")
+                    if pos_s is not None and negs:
+                        self.scored_rows += 1
+                        if obj.get("lang") != "banglish":
+                            self.scored_non_banglish_rows += 1
                 self.offsets.append(offset)
                 self.sources[src] += 1
                 self.row_sources.append(source_codes.setdefault(src, len(source_codes)))
@@ -625,7 +631,7 @@ def contrastive_batch_loss(
     if teacher_score_scale is None:
         if teacher is None:
             return loss
-        with torch.no_grad():
+        with torch.no_grad(), torch.autocast(device_type=torch.device(device).type, enabled=False):
             tq, tp = encode(teacher[0], teacher[1], *teacher_prefixes, pooling=teacher_pooling)
         return loss + margin_mse_weight * margin_mse_loss(
             *cosines(q, p, margin_edges), *cosines(tq, tp, margin_edges)
