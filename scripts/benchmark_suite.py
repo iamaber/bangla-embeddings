@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import json
-import re
 import sys
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +21,7 @@ from banglatok_embed.hybrid import (  # noqa: E402
     corpus_has_bengali_script,
     is_cross_script_banglish,
 )
-from scripts.common import write_manifest  # noqa: E402
+from scripts.common import format_output_stem, read_json, write_manifest  # noqa: E402
 from scripts.eval_retrieval import (  # noqa: E402
     DEFAULT_MODEL,
     DEFAULT_PASSAGE_PREFIX,
@@ -77,9 +76,9 @@ SUITES: dict[str, tuple[BenchmarkSpec, ...]] = {
         *FAST_SPECS,
         BenchmarkSpec("miracl-bn-dev", "miracl-bn-dev", aggregate=BANGLA_NATIVE),
         BenchmarkSpec(
-            "miracl-bn-dev-synthetic-banglish",
+            "miracl-bn-dev-synthetic-banglish-v2",
             "miracl-bn-dev",
-            REPO_ROOT / "data" / "eval_synthetic" / "miracl-bn-dev-synthetic-banglish.jsonl",
+            REPO_ROOT / "data" / "eval_synthetic" / "miracl-bn-dev-synthetic-banglish-v2.jsonl",
             synthetic=True,
         ),
     ),
@@ -87,20 +86,16 @@ SUITES: dict[str, tuple[BenchmarkSpec, ...]] = {
 
 
 def _cell(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    if isinstance(value, float):
-        return f"{value:.4f}"
-    return str(value)
+    return "n/a" if value is None else (f"{value:.4f}" if isinstance(value, float) else str(value))
 
 
 def _table(first_column: str, reports: Sequence[Mapping[str, Any]]) -> list[str]:
-    columns = " | ".join(f"{report['tag']} ({report['suite']})" for report in reports)
-    return [f"| {first_column} | {columns} |", "| --- |" + " ---: |" * len(reports)]
+    cols = " | ".join(f"{r['tag']} ({r['suite']})" for r in reports)
+    return [f"| {first_column} | {cols} |", "| --- |" + " ---: |" * len(reports)]
 
 
 def _row(label: str, values: Sequence[Any]) -> str:
-    return f"| {label} | " + " | ".join(_cell(value) for value in values) + " |"
+    return f"| {label} | " + " | ".join(_cell(v) for v in values) + " |"
 
 
 def _summary_rows(reports: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, list[Any]]]:
@@ -113,30 +108,40 @@ def _summary_rows(reports: Sequence[Mapping[str, Any]]) -> Iterator[tuple[str, l
             yield key, values
             continue
         for indices in protocols.values():
-            suites = "/".join(dict.fromkeys(reports[index]["suite"] for index in indices))
-            yield (
-                f"{key} ({suites})",
-                [value if index in indices else None for index, value in enumerate(values)],
-            )
+            suites = "/".join(dict.fromkeys(reports[i]["suite"] for i in indices))
+            yield f"{key} ({suites})", [v if i in indices else None for i, v in enumerate(values)]
 
 
 def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
     lines = ["## Summary", "", *_table("Metric", reports)]
     lines += [_row(label, values) for label, values in _summary_rows(reports)]
-    lines += [_row(name, [report[name] for report in reports]) for name in COUNTERS]
-    if any(report.get("bm25_weight", 0.0) > 0.0 for report in reports):
-        lines.append(_row("bm25_weight", [report.get("bm25_weight", 0.0) for report in reports]))
-        lines.append(
-            _row("bm25_gated_queries", [report.get("bm25_gated_queries", 0) for report in reports])
+    lines += [_row(name, [r[name] for r in reports]) for name in COUNTERS]
+    if any(r.get("bm25_weight", 0.0) > 0.0 for r in reports):
+        lines.append(_row("bm25_weight", [r.get("bm25_weight", 0.0) for r in reports]))
+        lines.append(_row("bm25_gated_queries", [r.get("bm25_gated_queries", 0) for r in reports]))
+    keys = dict.fromkeys(key for r in reports for key in r["benchmarks"])
+    mismatched = [
+        key
+        for key in keys
+        if len(
+            {
+                sha
+                for r in reports
+                if (row := r["benchmarks"].get(key)) and (sha := row.get("query_file_sha256"))
+            }
         )
-    keys = dict.fromkeys(key for report in reports for key in report["benchmarks"])
+        > 1
+    ]
+    if mismatched:
+        lines.append(
+            f"\n> Warning: query_file_sha256 differs across reports for: {', '.join(mismatched)}"
+        )
     for metric, title in METRICS:
         lines += ["", f"## {title}", "", *_table("Benchmark", reports)]
         for key in keys:
-            rows = [report["benchmarks"].get(key) for report in reports]
-            synthetic = any(row["synthetic"] for row in rows if row is not None)
-            label = f"{key} (synthetic)" if synthetic else key
-            lines.append(_row(label, [None if row is None else row[metric] for row in rows]))
+            rows = [r["benchmarks"].get(key) for r in reports]
+            label = f"{key} (synthetic)" if any(r["synthetic"] for r in rows if r) else key
+            lines.append(_row(label, [None if r is None else r[metric] for r in rows]))
     return "\n".join(lines)
 
 
@@ -148,8 +153,8 @@ def log_wandb(report: Mapping[str, Any], *, project: str, group: str | None) -> 
         for name, row in report["benchmarks"].items()
         for metric, _ in METRICS
     }
-    metrics |= {f"summary/{key}": value for key, value in report["summary"].items()}
-    metrics |= {f"summary/{key}": report[key] for key in COUNTERS}
+    metrics |= {f"summary/{k}": v for k, v in report["summary"].items()}
+    metrics |= {f"summary/{k}": report[k] for k in COUNTERS}
     run = wandb.init(
         project=project,
         group=group,
@@ -177,29 +182,23 @@ def main(argv: list[str] | None = None) -> None:
     add_hybrid_arguments(parser)
     parser.add_argument("--tag", help="report filename stem")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
-    parser.add_argument(
-        "--wandb-project", help="log metrics to this W&B project (off when omitted)"
-    )
+    parser.add_argument("--wandb-project", help="log metrics to this W&B project")
     parser.add_argument("--wandb-group", help="W&B group (experiment id)")
     args = parser.parse_args(argv)
 
     if args.compare:
-        print(
-            render_markdown([json.loads(path.read_text(encoding="utf-8")) for path in args.compare])
-        )
+        print(render_markdown([read_json(path) for path in args.compare]))
         return
 
     args.model, model_label = resolve_model_selection(args.model)
-    tag_stem = f"{model_label}__{args.suite}"
-    if args.bm25_weight > 0.0:
-        tag_stem += f"__bm25w{args.bm25_weight:g}"
-        if not args.bm25_script_gate:
-            tag_stem += "_nogate"
-    default_tag = re.sub(r"[^\w.-]+", "-", tag_stem)
-    tag = args.tag if args.tag is not None else default_tag
-    if not re.fullmatch(r"[\w.-]+", tag) or tag in {".", ".."}:
-        parser.error("--tag must be a filename stem (letters, numbers, _, -, .)")
-
+    tag = format_output_stem(
+        [model_label, args.suite],
+        args.tag,
+        parser,
+        "--tag",
+        bm25_weight=args.bm25_weight,
+        bm25_script_gate=args.bm25_script_gate,
+    )
     specs = SUITES[args.suite]
     embed, model_stats = load_encoder(
         args.model,
@@ -211,11 +210,8 @@ def main(argv: list[str] | None = None) -> None:
     benchmarks: dict[str, dict[str, Any]] = {}
     doc_cache: dict[str, tuple[list[str], Any, float]] = {}
     bm25_cache: dict[str, BM25Index] = {}
-    shared_sources = {
-        spec.source
-        for spec in specs
-        if sum(1 for other in specs if other.source == spec.source) > 1
-    }
+    shared_sources = {src for src, n in Counter(s.source for s in specs).items() if n > 1}
+
     for spec in specs:
         dataset = load_dataset(spec.source, spec.query_file)
         corpus_key = (
@@ -225,13 +221,12 @@ def main(argv: list[str] | None = None) -> None:
         )
         cached = doc_cache.get(corpus_key)
         if cached is None and spec.source in shared_sources and dataset.documents:
-            cached = encode_documents(
+            cached = doc_cache[corpus_key] = encode_documents(
                 dataset.documents,
                 embed,
                 passage_prefix=args.passage_prefix,
                 batch_size=args.batch_size,
             )
-            doc_cache[corpus_key] = cached
         cached_bm25 = bm25_cache.get(corpus_key) if args.bm25_weight > 0.0 else None
         if (
             args.bm25_weight > 0.0
@@ -239,17 +234,15 @@ def main(argv: list[str] | None = None) -> None:
             and cached is not None
             and dataset.documents
         ):
-            corpus_has_bn = corpus_has_bengali_script(dataset.documents[did] for did in cached[0])
+            has_bn = corpus_has_bengali_script(dataset.documents[did] for did in cached[0])
             if not args.bm25_script_gate or any(
-                not is_cross_script_banglish(query, corpus_has_bn)
-                for query in dataset.queries.values()
+                not is_cross_script_banglish(q, has_bn) for q in dataset.queries.values()
             ):
-                cached_bm25 = BM25Index(
+                cached_bm25 = bm25_cache[corpus_key] = BM25Index(
                     [dataset.documents[did] for did in cached[0]],
                     k1=args.bm25_k1,
                     b=args.bm25_b,
                 )
-                bm25_cache[corpus_key] = cached_bm25
         scores = evaluate_dataset(
             dataset,
             embed,
@@ -274,20 +267,19 @@ def main(argv: list[str] | None = None) -> None:
         del dataset
         print(f"{spec.key}: nDCG@10 {scores['ndcg@10']:.4f}", flush=True)
 
-    members = {key: [spec.key for spec in specs if spec.aggregate == key] for key in SUMMARY_KEYS}
-    hybrid_provenance = {
+    members = {k: [s.key for s in specs if s.aggregate == k] for k in SUMMARY_KEYS}
+    hybrid = {
         "bm25_weight": float(args.bm25_weight),
         "bm25_k1": float(args.bm25_k1),
         "bm25_b": float(args.bm25_b),
         "bm25_script_gate": bool(args.bm25_script_gate),
-        "bm25_gated_queries": sum(int(row["bm25_gated_queries"]) for row in benchmarks.values()),
+        "bm25_gated_queries": sum(int(r["bm25_gated_queries"]) for r in benchmarks.values()),
     }
     report = {
         "tag": tag,
         "suite": args.suite,
         "summary": {
-            key: fmean(benchmarks[name]["ndcg@10"] for name in names)
-            for key, names in members.items()
+            k: fmean(benchmarks[n]["ndcg@10"] for n in names) for k, names in members.items()
         },
         "aggregate_members": members,
         "benchmarks": benchmarks,
@@ -301,18 +293,17 @@ def main(argv: list[str] | None = None) -> None:
             "requested_dtype": args.dtype,
             **model_stats,
         },
-        "hybrid": hybrid_provenance,
-        **hybrid_provenance,
+        "hybrid": hybrid,
+        **hybrid,
         "num_benchmarks": len(benchmarks),
-        "errors": sum(row["errors"] for row in benchmarks.values()),
-        "work_items": sum(row["work_items"] for row in benchmarks.values()),
+        "errors": sum(r["errors"] for r in benchmarks.values()),
+        "work_items": sum(r["work_items"] for r in benchmarks.values()),
     }
     path = args.output_dir / f"{tag}.json"
     write_manifest(path, report)
     print(f"\n{render_markdown([report])}\n\nReport: {path}")
     if args.wandb_project is not None:
-        url = log_wandb(report, project=args.wandb_project, group=args.wandb_group)
-        print(f"W&B: {url}")
+        print(f"W&B: {log_wandb(report, project=args.wandb_project, group=args.wandb_group)}")
 
 
 if __name__ == "__main__":

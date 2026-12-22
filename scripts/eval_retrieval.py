@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -14,10 +12,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
+import numpy as np
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
-
-import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 for _path in (REPO_ROOT, REPO_ROOT / "src"):
@@ -28,6 +26,7 @@ from banglatok_embed.hybrid import (  # noqa: E402
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     BM25Index,
+    _validate_nonneg_finite,
     chunked_hybrid_top_k,
     corpus_has_bengali_script,
     fuse_scores,
@@ -35,7 +34,14 @@ from banglatok_embed.hybrid import (  # noqa: E402
     top_indices,
     validate_bm25_params,
 )
-from scripts.common import DATA_SOURCES, sha256_file, write_manifest  # noqa: E402
+from scripts.common import (  # noqa: E402
+    DATA_SOURCES,
+    format_output_stem,
+    iter_jsonl,
+    read_json,
+    sha256_file,
+    write_manifest,
+)
 from scripts.metrics import evaluate_rankings  # noqa: E402
 
 DEFAULT_MODEL = "iamaber/banglatok-embed-base"
@@ -72,13 +78,6 @@ class EncoderStats(TypedDict):
     model_size_bytes: int
 
 
-def _jsonl(path: Path) -> Iterator[dict]:
-    with path.open(encoding="utf-8") as inp:
-        for line in inp:
-            if line.strip():
-                yield json.loads(line)
-
-
 def load_dataset(
     source: str, query_file: str | Path | None = None, *, sources_root: Path = DATA_SOURCES
 ) -> RetrievalDataset:
@@ -86,21 +85,20 @@ def load_dataset(
     if not source_dir.is_relative_to(sources_root.resolve()):
         raise ValueError(f"Source escapes {sources_root}: {source}")
     manifest_path = source_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = read_json(manifest_path)
     provenance = {"source": source, "source_manifest_sha256": sha256_file(manifest_path)}
     if "split" in manifest:
         provenance["source_split"] = manifest["split"]
 
-    files = manifest["files"]
-    if "pairs.jsonl" in files:
+    if "pairs.jsonl" in manifest["files"]:
         if query_file is not None:
             raise ValueError("--query-file is not supported for pairs.jsonl sources")
         documents, queries, qrels = {}, {}, {}
-        for row in _jsonl(source_dir / "pairs.jsonl"):
-            pair_id = row["id"]
-            documents[pair_id] = row["bn"]
-            queries[pair_id] = row["banglish"] if "banglish" in row else row["en"]
-            qrels[pair_id] = {pair_id: 1}
+        for row in iter_jsonl(source_dir / "pairs.jsonl"):
+            pid = row["id"]
+            documents[pid] = row["bn"]
+            queries[pid] = row["banglish"] if "banglish" in row else row["en"]
+            qrels[pid] = {pid: 1}
         provenance["query_file"] = "pairs.jsonl"
     else:
         corpus_dir = (source_dir / manifest.get("corpus_source", ".")).resolve()
@@ -108,11 +106,11 @@ def load_dataset(
             raise ValueError(f"{manifest_path}: corpus_source escapes {sources_root}")
         if corpus_dir != source_dir:
             provenance["corpus_manifest_sha256"] = sha256_file(corpus_dir / "manifest.json")
-        documents = {row["id"]: row["text"] for row in _jsonl(corpus_dir / "documents.jsonl")}
+        documents = {row["id"]: row["text"] for row in iter_jsonl(corpus_dir / "documents.jsonl")}
         query_path = source_dir / (query_file or "queries.jsonl")
-        queries = {row["id"]: row["text"] for row in _jsonl(query_path)}
+        queries = {row["id"]: row["text"] for row in iter_jsonl(query_path)}
         qrels = {qid: {} for qid in queries}
-        for row in _jsonl(source_dir / "qrels.jsonl"):
+        for row in iter_jsonl(source_dir / "qrels.jsonl"):
             qid, did = row["query_id"], row["document_id"]
             if qid in qrels:
                 if did not in documents:
@@ -134,32 +132,14 @@ def chunked_top_k(
     chunk_size: int = 16_384,
     query_chunk_size: int = 128,
 ) -> np.ndarray:
-    if k < 1 or chunk_size < 1 or query_chunk_size < 1:
-        raise ValueError("k and chunk sizes must be positive")
-    k = min(k, len(documents))
-    result = np.empty((len(queries), k), dtype=np.intp)
-    if not k:
-        return result
-    for qstart in range(0, len(queries), query_chunk_size):
-        query_block = queries[qstart : qstart + query_chunk_size]
-        best_ids = result[qstart : qstart + len(query_block)]
-        best_scores = np.empty(best_ids.shape, dtype=np.result_type(queries, documents))
-        seen = 0
-        for start in range(0, len(documents), chunk_size):
-            scores = query_block @ documents[start : start + chunk_size].T
-            for row, row_scores in enumerate(scores):
-                local = top_indices(row_scores, k)
-                ids = local + start
-                values = row_scores[local]
-                if seen:
-                    ids = np.concatenate((best_ids[row, :seen], ids))
-                    values = np.concatenate((best_scores[row, :seen], values))
-                    order = np.lexsort((ids, -values))[:k]
-                    ids, values = ids[order], values[order]
-                best_ids[row, : ids.size] = ids
-                best_scores[row, : values.size] = values
-            seen = min(k, seen + scores.shape[1])
-    return result
+    return chunked_hybrid_top_k(
+        queries,
+        documents,
+        bm25_weight=0.0,
+        k=k,
+        chunk_size=chunk_size,
+        query_chunk_size=query_chunk_size,
+    )
 
 
 def encode_documents(
@@ -171,8 +151,7 @@ def encode_documents(
 ) -> tuple[list[str], np.ndarray, float]:
     doc_ids = list(documents)
     if not doc_ids:
-        probe = embed([passage_prefix])
-        return doc_ids, np.empty((0, probe.shape[1]), dtype=np.float32), 0.0
+        return doc_ids, np.empty((0, embed([passage_prefix]).shape[1]), dtype=np.float32), 0.0
     vectors, docs_per_second = _encode(documents, embed, passage_prefix, batch_size)
     return doc_ids, vectors, docs_per_second
 
@@ -180,20 +159,23 @@ def encode_documents(
 def _encode(
     texts: Mapping[str, str], embed: Embedder, prefix: str, batch_size: int
 ) -> tuple[np.ndarray, float]:
+    if not texts:
+        raise ValueError("cannot encode empty text mapping")
     start = perf_counter()
-    items = [(idx, prefix + text) for idx, text in enumerate(texts.values())]
-    order = sorted(items, key=lambda pair: len(pair[1]), reverse=True)
-    batches = batched(order, batch_size)
-    first_batch = next(batches)
-    first_vecs = embed([text for _, text in first_batch])
-    vectors = np.empty((len(items), first_vecs.shape[1]), dtype=np.float32)
-    for pos, (orig_idx, _) in enumerate(first_batch):
-        vectors[orig_idx] = first_vecs[pos]
-    for batch in batches:
-        batch_vecs = embed([text for _, text in batch])
+    order = sorted(
+        ((idx, prefix + text) for idx, text in enumerate(texts.values())),
+        key=lambda pair: len(pair[1]),
+        reverse=True,
+    )
+    vectors: np.ndarray | None = None
+    for batch in batched(order, batch_size):
+        vecs = embed([text for _, text in batch])
+        if vectors is None:
+            vectors = np.empty((len(order), vecs.shape[1]), dtype=np.float32)
         for pos, (orig_idx, _) in enumerate(batch):
-            vectors[orig_idx] = batch_vecs[pos]
-    return vectors, len(items) / (perf_counter() - start)
+            vectors[orig_idx] = vecs[pos]
+    assert vectors is not None
+    return vectors, len(order) / max(perf_counter() - start, 1e-12)
 
 
 def evaluate_dataset(
@@ -213,13 +195,20 @@ def evaluate_dataset(
     precomputed_bm25: BM25Index | None = None,
 ) -> dict[str, float | int | bool]:
     validate_bm25_params(weight=bm25_weight, k1=bm25_k1, b=bm25_b)
-    if candidate_mode == "full":
-        documents = dataset.documents
-    elif candidate_mode == "judged":
-        judged = {did for grades in dataset.qrels.values() for did in grades}
-        documents = {did: text for did, text in dataset.documents.items() if did in judged}
-    else:
+    if candidate_mode not in {"full", "judged"}:
         raise ValueError(f"Unknown candidate mode: {candidate_mode}")
+    if precomputed_docs is not None and candidate_mode != "full":
+        raise ValueError("precomputed_docs is only supported when candidate_mode='full'")
+    judged = (
+        {did for grades in dataset.qrels.values() for did in grades}
+        if candidate_mode == "judged"
+        else None
+    )
+    documents = (
+        dataset.documents
+        if judged is None
+        else {did: text for did, text in dataset.documents.items() if did in judged}
+    )
 
     queries, queries_per_second = _encode(dataset.queries, embed, query_prefix, batch_size)
     if precomputed_docs is not None:
@@ -231,10 +220,13 @@ def evaluate_dataset(
         )
         encoded_docs = len(documents)
     else:
-        doc_ids = []
-        vectors = np.empty((0, queries.shape[1]), dtype=np.float32)
-        docs_per_second = 0.0
-        encoded_docs = 0
+        doc_ids, vectors, docs_per_second, encoded_docs = (
+            [],
+            np.empty((0, queries.shape[1]), dtype=np.float32),
+            0.0,
+            0,
+        )
+
     query_ids = list(dataset.queries)
     query_texts = [dataset.queries[qid] for qid in query_ids]
     if candidate_mode == "judged":
@@ -245,7 +237,7 @@ def evaluate_dataset(
         ]
 
     bm25_index: BM25Index | None = None
-    bm25_gated: list[bool] = [False] * len(query_ids)
+    bm25_gated = [False] * len(query_ids)
     bm25_gated_queries = 0
     if bm25_weight > 0.0 and doc_ids:
         if precomputed_bm25 is not None:
@@ -254,7 +246,7 @@ def evaluate_dataset(
                     f"precomputed_bm25 has {precomputed_bm25.num_docs} docs, "
                     f"expected {len(doc_ids)}"
                 )
-            if precomputed_bm25.k1 != bm25_k1 or precomputed_bm25.b != bm25_b:
+            if (precomputed_bm25.k1, precomputed_bm25.b) != (bm25_k1, bm25_b):
                 raise ValueError(
                     f"precomputed_bm25 params (k1={precomputed_bm25.k1}, b={precomputed_bm25.b}) "
                     f"do not match requested (k1={bm25_k1}, b={bm25_b})"
@@ -266,46 +258,36 @@ def evaluate_dataset(
             bm25_gated = [is_cross_script_banglish(text, corpus_has_bn) for text in query_texts]
             bm25_gated_queries = sum(bm25_gated)
         if bm25_gated_queries < len(query_ids):
-            bm25_index = (
-                precomputed_bm25
-                if precomputed_bm25 is not None
-                else BM25Index(
-                    [dataset.documents[did] for did in doc_ids],
-                    k1=bm25_k1,
-                    b=bm25_b,
-                )
+            bm25_index = precomputed_bm25 or BM25Index(
+                [dataset.documents[did] for did in doc_ids], k1=bm25_k1, b=bm25_b
             )
 
     def search(embeddings: np.ndarray, query_offset: int = 0) -> Iterator[np.ndarray]:
         if candidate_mode == "full":
-            if bm25_index is not None:
-                end = query_offset + len(embeddings)
-                yield from chunked_hybrid_top_k(
-                    embeddings,
-                    vectors,
-                    query_texts[query_offset:end],
-                    bm25_index,
+            end = query_offset + len(embeddings)
+            yield from chunked_hybrid_top_k(
+                embeddings,
+                vectors,
+                query_texts[query_offset:end] if bm25_index is not None else None,
+                bm25_index,
+                bm25_weight=bm25_weight if bm25_index is not None else 0.0,
+                gated=bm25_gated[query_offset:end] if bm25_index is not None else None,
+                chunk_size=chunk_size,
+            )
+            return
+        for i, query in enumerate(embeddings, query_offset):
+            indices = candidates[i]
+            scores_i = vectors[indices] @ query
+            if bm25_index is not None and not bm25_gated[i]:
+                # Judged mode max-normalizes BM25 over each query's judged candidates,
+                # whereas full mode normalizes over the full corpus (not directly comparable).
+                scores_i = fuse_scores(
+                    scores_i,
+                    bm25_index.score_candidates(query_texts[i], indices),
                     bm25_weight=bm25_weight,
-                    gated=bm25_gated[query_offset:end],
-                    chunk_size=chunk_size,
+                    gated=False,
                 )
-            else:
-                yield from chunked_top_k(embeddings, vectors, chunk_size=chunk_size)
-        else:
-            for i, query in enumerate(embeddings, query_offset):
-                indices = candidates[i]
-                dense_scores = vectors[indices] @ query
-                if bm25_index is not None and not bm25_gated[i]:
-                    bm25_scores = bm25_index.score_candidates(query_texts[i], indices)
-                    combined = fuse_scores(
-                        dense_scores,
-                        bm25_scores,
-                        bm25_weight=bm25_weight,
-                        gated=False,
-                    )
-                else:
-                    combined = dense_scores
-                yield indices[top_indices(combined, 10)]
+            yield indices[top_indices(scores_i, 10)]
 
     rankings = {
         qid: [doc_ids[idx] for idx in indices]
@@ -314,8 +296,7 @@ def evaluate_dataset(
     scores = evaluate_rankings(rankings, dataset.qrels)
 
     def run_single(idx: int) -> None:
-        vector = embed([query_prefix + dataset.queries[query_ids[idx]]])
-        next(search(vector, idx))
+        next(search(embed([query_prefix + dataset.queries[query_ids[idx]]]), idx))
 
     run_single(0)
     latencies = []
@@ -324,9 +305,12 @@ def evaluate_dataset(
         run_single(idx)
         latencies.append((perf_counter() - start) * 1000)
     p50, p95 = np.percentile(latencies, [50, 95])
+    nonfinite_errors = int((~np.isfinite(queries)).any(axis=1).sum()) + int(
+        (~np.isfinite(vectors)).any(axis=1).sum()
+    )
     return {
         **scores,
-        "errors": 0,
+        "errors": nonfinite_errors,
         "work_items": encoded_docs + len(query_ids) + len(latencies) + 1,
         "num_encoded_documents": encoded_docs,
         "docs_per_second": docs_per_second,
@@ -362,16 +346,17 @@ def load_encoder(
         raise ValueError(f"Unknown pooling strategy: {pooling}")
     try:
         import torch
+        from huggingface_hub import hf_hub_download
         from transformers import AutoConfig, AutoModel, AutoTokenizer
     except ImportError as exc:
         raise SystemExit("Install the eval extra with `uv sync --extra eval --extra dev`.") from exc
-    from huggingface_hub import hf_hub_download
 
     if device == "auto":
-        if torch.cuda.is_available():
-            device = "cuda"
-        else:
-            device = "mps" if torch.backends.mps.is_available() else "cpu"
+        device = (
+            "cuda"
+            if torch.cuda.is_available()
+            else ("mps" if torch.backends.mps.is_available() else "cpu")
+        )
     target = torch.device(device)
     if dtype == "auto":
         dtype = "fp32"
@@ -380,8 +365,7 @@ def load_encoder(
                 dtype = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
     precision = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[dtype]
 
-    directory = Path(model_name).expanduser()
-    revision = None
+    directory, revision = Path(model_name).expanduser(), None
     if directory.is_dir():
         model_name = str(directory.resolve())
     elif directory.is_absolute() or model_name.startswith(("./", "../")):
@@ -389,18 +373,26 @@ def load_encoder(
     else:
         directory = Path(hf_hub_download(model_name, "config.json")).parent
         revision = directory.name
+
     tokenizer = cast(
         "PreTrainedTokenizerBase", AutoTokenizer.from_pretrained(model_name, revision=revision)
     )
     config = AutoConfig.from_pretrained(model_name, revision=revision)
-    model_kwargs: dict[str, Any] = {}
-    if config.model_type in {"bert", "roberta", "xlm-roberta"}:
-        model_kwargs["add_pooling_layer"] = False
-    model = AutoModel.from_pretrained(
-        model_name, config=config, revision=revision, torch_dtype=precision, **model_kwargs
+    model_kwargs: dict[str, Any] = (
+        {"add_pooling_layer": False}
+        if config.model_type in {"bert", "roberta", "xlm-roberta"}
+        else {}
     )
-    model.to(target).eval()
+    model = (
+        AutoModel.from_pretrained(
+            model_name, config=config, revision=revision, torch_dtype=precision, **model_kwargs
+        )
+        .to(target)
+        .eval()
+    )
     max_length = min(max_length, tokenizer.model_max_length)
+
+    from banglatok_embed.student import mean_pool_and_normalize
 
     def embed(texts: list[str]) -> np.ndarray:
         with torch.inference_mode():
@@ -414,12 +406,10 @@ def load_encoder(
             ).to(target)
             hidden = model(**inputs).last_hidden_state
             if pooling == "cls":
-                pooled = hidden[:, 0].to(dtype=torch.float32)
-            else:
-                mask = inputs["attention_mask"].bool().unsqueeze(-1)
-                pooled = hidden.masked_fill(~mask, 0).sum(dim=1, dtype=torch.float32)
-                pooled /= mask.sum(dim=1).clamp_min(1)
-            return torch.nn.functional.normalize(pooled, p=2, dim=-1).cpu().numpy()
+                return (
+                    torch.nn.functional.normalize(hidden[:, 0].float(), p=2, dim=-1).cpu().numpy()
+                )
+            return mean_pool_and_normalize(hidden, inputs["attention_mask"]).cpu().numpy()
 
     return embed, {
         "model_revision": revision,
@@ -439,18 +429,16 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _non_negative_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number) or number < 0.0:
-        raise argparse.ArgumentTypeError("must be finite and >= 0")
-    return number
+def _bounded_float(upper: float | None = None) -> Callable[[str], float]:
+    def parse(value: str) -> float:
+        number = float(value)
+        try:
+            _validate_nonneg_finite("value", number, upper=upper)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return number
 
-
-def _unit_interval_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
-        raise argparse.ArgumentTypeError("must be finite and in [0, 1]")
-    return number
+    return parse
 
 
 def add_encoder_arguments(parser: argparse.ArgumentParser) -> None:
@@ -463,12 +451,12 @@ def add_encoder_arguments(parser: argparse.ArgumentParser) -> None:
 def add_hybrid_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--bm25-weight",
-        type=_non_negative_float,
+        type=_bounded_float(),
         default=0.0,
         help="linear BM25 fusion weight (0 disables BM25)",
     )
-    parser.add_argument("--bm25-k1", type=_non_negative_float, default=DEFAULT_BM25_K1)
-    parser.add_argument("--bm25-b", type=_unit_interval_float, default=DEFAULT_BM25_B)
+    parser.add_argument("--bm25-k1", type=_bounded_float(), default=DEFAULT_BM25_K1)
+    parser.add_argument("--bm25-b", type=_bounded_float(1.0), default=DEFAULT_BM25_B)
     parser.add_argument(
         "--no-bm25-script-gate",
         dest="bm25_script_gate",
@@ -492,22 +480,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--name", help="report filename stem")
     args = parser.parse_args(argv)
     args.model, model_label = resolve_model_selection(args.model)
-    name_parts = [
-        model_label,
-        args.source,
-        Path(args.query_file or "queries").stem,
-        args.candidate_mode,
-    ]
-    if args.bm25_weight > 0.0:
-        suffix = f"bm25w{args.bm25_weight:g}"
-        if not args.bm25_script_gate:
-            suffix += "_nogate"
-        name_parts.append(suffix)
-    default_name = "__".join(name_parts)
-    name = args.name if args.name is not None else re.sub(r"[^\w.-]+", "-", default_name)
-    if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
-        parser.error("--name must be a filename stem (letters, numbers, _, -, .)")
-
+    name = format_output_stem(
+        [model_label, args.source, Path(args.query_file or "queries").stem, args.candidate_mode],
+        args.name,
+        parser,
+        "--name",
+        bm25_weight=args.bm25_weight,
+        bm25_script_gate=args.bm25_script_gate,
+    )
     dataset = load_dataset(args.source, args.query_file)
     embed, model_stats = load_encoder(
         args.model,
@@ -530,40 +510,43 @@ def main(argv: list[str] | None = None) -> None:
     )
     path = OUTPUT_DIR / f"{name}.json"
     write_manifest(
-        path,
-        {
-            **vars(args),
-            **dataset.provenance,
-            **model_stats,
-            **scores,
-            "name": name,
-        },
+        path, {**vars(args), **dataset.provenance, **model_stats, **scores, "name": name}
     )
-
     print(
         f"{args.model} · {args.source}/{dataset.provenance['query_file']} · {args.candidate_mode}"
     )
     print("| Metric | Value |\n| --- | ---: |")
-    for key, label in (("recall@10", "Recall@10"), ("ndcg@10", "nDCG@10"), ("mrr@10", "MRR@10")):
-        print(f"| {label} | {scores[key]:.4f} |")
-    scored, skipped = scores["num_queries"], scores["num_skipped_no_positive"]
-    print(f"| Queries scored / skipped | {scored} / {skipped} |")
+    gate = "on" if args.bm25_script_gate else "off"
+    rows = [
+        ("Recall@10", f"{scores['recall@10']:.4f}"),
+        ("nDCG@10", f"{scores['ndcg@10']:.4f}"),
+        ("MRR@10", f"{scores['mrr@10']:.4f}"),
+        (
+            "Queries scored / skipped",
+            f"{scores['num_queries']} / {scores['num_skipped_no_positive']}",
+        ),
+        ("Errors / work items (text encodes)", f"{scores['errors']} / {scores['work_items']}"),
+        (
+            "Params total / embedding",
+            f"{model_stats['total_params']:,} / {model_stats['embedding_params']:,}",
+        ),
+        ("Model weights on disk (MiB)", f"{model_stats['model_size_bytes'] / 2**20:.2f}"),
+        (
+            "Docs/s / queries/s",
+            f"{scores['docs_per_second']:.2f} / {scores['queries_per_second']:.2f}",
+        ),
+        (
+            "Single-query p50 / p95 (ms)",
+            f"{scores['single_query_p50_ms']:.2f} / {scores['single_query_p95_ms']:.2f}",
+        ),
+    ]
     if args.bm25_weight > 0.0:
-        gate_label = "on" if args.bm25_script_gate else "off"
-        print(
-            f"| BM25 (w / k1 / b / gate / gated) | "
+        bm = (
             f"{args.bm25_weight:g} / {args.bm25_k1:g} / {args.bm25_b:g} / "
-            f"{gate_label} / {scores['bm25_gated_queries']} |"
+            f"{gate} / {scores['bm25_gated_queries']}"
         )
-    print(f"| Errors / work items (text encodes) | {scores['errors']} / {scores['work_items']} |")
-    total, embedding = model_stats["total_params"], model_stats["embedding_params"]
-    print(f"| Params total / embedding | {total:,} / {embedding:,} |")
-    print(f"| Model weights on disk (MiB) | {model_stats['model_size_bytes'] / 2**20:.2f} |")
-    docs_per_sec, queries_per_sec = scores["docs_per_second"], scores["queries_per_second"]
-    print(f"| Docs/s / queries/s | {docs_per_sec:.2f} / {queries_per_sec:.2f} |")
-    p50, p95 = scores["single_query_p50_ms"], scores["single_query_p95_ms"]
-    print(f"| Single-query p50 / p95 (ms) | {p50:.2f} / {p95:.2f} |")
-    print(f"\nReport: {path}")
+        rows.insert(4, ("BM25 (w / k1 / b / gate / gated)", bm))
+    print("\n".join(f"| {label} | {val} |" for label, val in rows) + f"\n\nReport: {path}")
 
 
 if __name__ == "__main__":
