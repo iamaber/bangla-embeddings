@@ -125,23 +125,25 @@ def search(query: str, bm25_weight: float = 0.10):
 
 ## Benchmarks
 
-All scores are nDCG@10 from `scripts/benchmark_suite.py --suite full` with bf16, `max_length=512`, and `candidate_mode=full`. Each run covered 62,479 work items with 0 errors.
+All scores are nDCG@10 from `scripts/benchmark_suite.py --suite full` with bf16, `max_length=512`, and `candidate_mode=full`. Each full run encodes 360,232 work items with 0 errors (historical baseline JSONs logged 62,479 before shared-corpus document encodes were counted).
 
 | Benchmark | Split | Docs | e5-base | e5-large | bge-m3 | ours (dense) | ours + BM25 |
 |---|---|---:|---:|---:|---:|---:|---:|
 | belebele-bn-latn | Zero-shot | 488 | 0.2312 | 0.3283 | 0.3870 | **0.7735** | **0.7735** |
-| miracl-bn-banglish | In-domain synthetic | 297,265 | 0.0012 | 0.0002 | 0.0303 | **0.7363** | **0.7363** |
+| miracl-bn-banglish (v1) | In-domain synthetic | 297,265 | 0.0012 | 0.0002 | 0.0303 | **0.7363** | **0.7363** |
 | belebele-bn | Zero-shot | 488 | 0.8590 | 0.9067 | **0.9156** | 0.8820 | 0.9006 |
 | indicqa-bn-eval | Zero-shot | 250 | 0.8192 | 0.8498 | 0.8362 | 0.8391 | **0.9010** |
 | miracl-bn-dev | In-domain | 297,265 | 0.7086 | 0.7601 | **0.7951** | 0.7780 | 0.7870 |
 | Bangla-script mean | 3 sets above | - | 0.7956 | 0.8388 | 0.8490 | 0.8330 | **0.8629** |
-| wands-en | Zero-shot | 42,994 | 0.5838 | 0.6649 | 0.6762 | 0.6484 | **0.6985** |
+| wands-en | Zero-shot (96q/95 scored) | 42,994 | 0.5838 | 0.6649 | 0.6762 | 0.6484 | **0.6985** |
 | banglatlit-bn-test | In-domain bitext | 2,500 | 0.6290 | 0.7444 | 0.7912 | **0.9921** | **0.9921** |
 | dakshina-bn-test | In-domain bitext | 4,995 | 0.4198 | 0.5774 | 0.6208 | **0.9971** | **0.9971** |
 
 Fairness notes:
 - Baselines are dense-only. We did not run BM25 fusion (`w=0.10`, one weight chosen on dev data) with e5 or bge-m3, and it may raise their scores too.
-- In-domain splits (`miracl-bn-dev`, `miracl-bn-banglish`, `banglatlit-bn-test`, `dakshina-bn-test`) share source distributions with training while baselines are zero-shot.
+- In-domain splits (`miracl-bn-dev`, `miracl-bn-banglish (v1)`, `banglatlit-bn-test`, `dakshina-bn-test`) share source distributions with training while baselines are zero-shot.
+- `miracl-bn-banglish (v1)` scores were measured on the v1 synthetic query set (`15ea8b1d…`). Current `HEAD` generates and evaluates `miracl-bn-dev-synthetic-banglish-v2` (371 of 411 queries updated), so rerun all models on v2 for direct comparison.
+- `wands-en` evaluates the 96-query held-out fold (95 queries with positive judgments) over all 42,994 documents, so small differences on that row carry sampling noise.
 - `indicqa-bn-eval` has 250 docs, so dense 0.8391 vs bge-m3 0.8362 is within noise.
 
 <p align="center">
@@ -154,11 +156,14 @@ Fairness notes:
 
 ### Size and latency (Colab L4, dense)
 
-| Model | Total params | Embedding params | Disk (FP32) | miracl-bn p50 |
+| Model | Total params | Embedding params | Disk (FP32) | miracl-bn p50 (indicative) |
 |---|---:|---:|---:|---:|
 | BAAI/bge-m3 | 566.7M | 256.0M | 2,271 MB | 77.0 ms |
-| intfloat/multilingual-e5-large | 559.9M | 256.0M | 2,240 MB | 75.0 ms |
+| intfloat/multilingual-e5-large | 558.8M | 256.0M | 2,240 MB | 41.2 ms |
+| intfloat/multilingual-e5-base | 277.5M | 192.0M | 1,112 MB | 29.6 ms |
 | **iamaber/banglatok-embed-base** | **106.8M** | **21.3M** | **427 MB** | **32.9 ms** |
+
+Parameter counts exclude the unused pooling layer (`e5-large` is 559.9M with pooler). Single-query `miracl-bn p50` timings come from separate Colab L4 benchmark runs and are indicative only (for example, `bge-m3` measured 77.0 ms on native `miracl-bn-dev` and 41.5 ms on the synthetic track over the same corpus).
 
 On Apple M5 MPS with `fp16`, `banglatok-embed-base` with hybrid BM25 (`w=0.10`) takes 6.5 to 8.0 ms p50 per query on the `belebele-bn` and `indicqa-bn-eval` corpora, which hold 250 to 488 documents.
 
@@ -203,9 +208,9 @@ uv run --extra eval --extra dev pytest -q tests
 
 Stage the evaluation data with these scripts:
 
-- `scripts/fetch_*.py` writes the sources under `data/sources/`.
-- `scripts/build_training_splits.py` writes `data/prepared/wands_split/wands_eval/queries.jsonl`.
-- `scripts/generate_banglish_views.py` writes `data/eval_synthetic/miracl-bn-dev-synthetic-banglish.jsonl`.
+- `scripts/fetch_*.py` writes the Bengali evaluation sources under `data/sources/`. Stage `wayfair/WANDS` separately under `data/sources/wands-en/` (`queries.jsonl`, `documents.jsonl`, `qrels.jsonl`, `manifest.json`).
+- `scripts/build_training_splits.py --wands-eval-only` writes `data/prepared/wands_split/wands_eval/queries.jsonl` from `data/sources/wands-en/` without requiring training corpora.
+- `scripts/generate_banglish_views.py` writes `data/eval_synthetic/miracl-bn-dev-synthetic-banglish-v2.jsonl`.
 
 [docs/DATASETS.md](docs/DATASETS.md) lists dataset provenance and anti-leakage rules. Then run the benchmark suite against the published Hugging Face weights:
 
