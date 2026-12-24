@@ -194,17 +194,35 @@ def build_v5_dataset(
             added += 1
 
     datasets: dict[str, list[dict[str, Any]]] = {}
-    parent_removed: dict[str, dict[str, int]] = {}
+    parent_eval_removed: dict[str, dict[str, int]] = {}
+    parent_wands_removed: dict[str, dict[str, int]] = {}
     for kind, fname in names.items():
-        rem: Counter[str] = Counter()
+        keys = INPUTS[kind][1]
+        eval_rem: Counter[str] = Counter()
+        wands_rem: Counter[str] = Counter()
         kept_parent = []
-        for row in clean_rows(parent / fname, kind, index, rem, wands_exact=wands):
-            if row.get("source") in WANDS_SOURCES:
-                rem["rows"] += 1
+        for row in clean_rows(parent / fname, kind, index, eval_rem):
+            if row.get("source") in WANDS_SOURCES or any(
+                _digest(row[key]) in wands for key in keys
+            ):
+                wands_rem["rows"] += 1
                 continue
+            if kind == "contrastive":
+                negatives = row["negatives"]
+                kept_idx = [i for i, text in enumerate(negatives) if _digest(text) not in wands]
+                wands_rem["negatives"] += len(negatives) - len(kept_idx)
+                row["negatives"] = [negatives[i] for i in kept_idx]
+                for aligned in ("grades", "teacher_neg_scores"):
+                    vals = row.get(aligned)
+                    if isinstance(vals, list) and len(vals) == len(negatives):
+                        row[aligned] = [vals[i] for i in kept_idx]
             kept_parent.append(row)
         datasets[kind] = [*kept_parent, *new_rows[fname]]
-        parent_removed[fname] = {"rows": rem["rows"], "negatives": rem["negatives"]}
+        parent_eval_removed[fname] = {"rows": eval_rem["rows"], "negatives": eval_rem["negatives"]}
+        parent_wands_removed[fname] = {
+            "rows": wands_rem["rows"],
+            "negatives": wands_rem["negatives"],
+        }
 
     def _fresh_dirty(text: str, is_q: bool) -> bool:
         return (
@@ -243,12 +261,17 @@ def build_v5_dataset(
             **{k: v for k, v in parent_manifest.items() if k != "excluded"},
             "eval_items": len(index.items),
             "held_out_miracl_articles": len(index.held_out_articles),
+            "wands_eval_corpus_exclusion": {
+                **parent_manifest.get("wands_eval_corpus_exclusion", {}),
+                "wands_fully_held_out": True,
+            },
             "parent": {
                 "name": parent.name,
                 "manifest_sha256": sha256_file(parent / "manifest.json"),
             },
             "files": files_meta,
-            "parent_rows_removed_by_current_eval_index": parent_removed,
+            "parent_rows_removed_by_current_eval_index": parent_eval_removed,
+            "parent_rows_removed_by_wands_exclusion": parent_wands_removed,
             "source_licenses": prune_source_licenses(files_meta, all_licenses),
             "esci_en": {
                 "license": esci_manifest["license"],

@@ -187,6 +187,4 @@ def test_tydi_and_swim_build_rows_enforce_article_title_and_raw_body_guards(tmp_
         swim_pairs, existing=existing, sources_dir=sources, seed=0, sample=10
     )
     assert [r["id"] for r in s_rows] == ["swim-ir-bn:bengali_901#0"]
-    assert (
-        s_stats["after_eval_deny_positive"] == 2 and s_stats["after_existing_train_query"] == 1
-    )
+    assert s_stats["after_eval_deny_positive"] == 2 and s_stats["after_existing_train_query"] == 1

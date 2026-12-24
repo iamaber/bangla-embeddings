@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from scripts.build_training_splits import build_training_splits
-from scripts.check_leakage import build_eval_index, index_wands_holdout
+from scripts.check_leakage import EvalDenyIndex, build_eval_index, index_wands_holdout
 from scripts.common import hash_order as _hash_order
 from scripts.common import sha256_file, write_jsonl
 from scripts.generate_banglish_views import STYLES, generate_training_views, romanize
 from scripts.generate_banglish_views import main as views_main
+from scripts.sanitize_training_inputs import clean_rows, sanitize
 from scripts.sanitize_training_inputs import main as sanitize_main
-from scripts.sanitize_training_inputs import sanitize
 from tests.conftest import cli_args, read_json, read_jsonl, stage_retrieval, stage_source
 
 
@@ -518,6 +519,30 @@ def test_sanitize_prepared_training_rows_and_negatives(tmp_path: Path) -> None:
     )
     assert len(read_jsonl(wands_only_out / "wands_split/wands_eval/queries.jsonl")) == 2
     assert not (wands_only_out / "distill_corpus.jsonl").exists()
+
+
+def test_clean_rows_derives_article_id_from_miracl_corpus_row_ids(tmp_path: Path) -> None:
+    index = EvalDenyIndex()
+    index.held_out_articles.add("348487")
+    rows = [
+        {"id": row_id, "text": f"unmatched passage {i}"}
+        for i, row_id in enumerate(
+            (
+                "miracl-long:miracl-bn-corpus:348487#13",
+                "anc-bn:miracl-bn-corpus:348487#1",
+                "mrtydi-en:348487#0",
+                "miracl-long:miracl-bn-corpus:3484870#13",
+                "miracl-bn-corpus:#1",
+                348487,
+            )
+        )
+    ]
+    rows.append({"text": "row without any id"})
+    path = tmp_path / "distill.jsonl"
+    write_jsonl(path, rows)
+    removed: Counter[str] = Counter()
+    assert list(clean_rows(path, "distill", index, removed)) == rows[2:]
+    assert removed == {"rows": 2}
 
 
 @pytest.mark.parametrize(

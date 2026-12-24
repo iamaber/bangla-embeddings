@@ -27,7 +27,9 @@ def _setup_v5(
     esci_docs: list[tuple[str, str]],
     esci_qrels: list[dict[str, Any]],
     extra_distill: list[dict[str, Any]] | None = None,
+    extra_contrastive_negatives: list[str] | None = None,
     extra_licenses: dict[str, Any] | None = None,
+    parent_wands_exclusion: dict[str, Any] | None = None,
 ) -> tuple[Path, Path, dict[str, list[dict[str, Any]]]]:
     sources = tmp_path / "sources"
     wands_m = stage_retrieval(
@@ -59,8 +61,13 @@ def _setup_v5(
                 "c1",
                 "capital of bangladesh",
                 "Dhaka is the capital of Bangladesh.",
-                ["Chattogram is a port city."],
+                ["Chattogram is a port city.", *(extra_contrastive_negatives or ())],
                 lang="en",
+                **(
+                    {"grades": [2, 0], "teacher_neg_scores": [1.5, -0.5]}
+                    if extra_contrastive_negatives
+                    else {}
+                ),
             )
         ],
     }
@@ -71,7 +78,11 @@ def _setup_v5(
         {"s": wands_ref, **(extra_licenses or {})},
         allowed_licenses=["Apache-2.0", "MIT"],
         extra={
-            "wands_eval_corpus_exclusion": {"wands_fully_held_out": True},
+            **(
+                {"wands_eval_corpus_exclusion": parent_wands_exclusion}
+                if parent_wands_exclusion is not None
+                else {}
+            ),
             "excluded": {"stale_v4_counter": 9},
         },
     )
@@ -108,6 +119,7 @@ def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path
                 ("2", "p-mug", "I", 0),
             )
         ],
+        parent_wands_exclusion={"wands_fully_held_out": False, "audited_docs": 1},
     )
     output = tmp_path / "prepared" / "v5"
     manifest = build_v5_dataset(parent, output, EvalDenyIndex(), sources_dir=sources, root=parent)
@@ -132,7 +144,11 @@ def test_build_v5_drops_wands_matching_esci_rows_and_keeps_schema(tmp_path: Path
     dropped = manifest["esci_en"]["dropped_rows_by_file"]
     assert dropped["contrastive_train.jsonl"]["wands_exact"] == 1
     assert dropped["distill_corpus.jsonl"]["wands_exact"] == 1
-    assert manifest["wands_eval_corpus_exclusion"] == {"wands_fully_held_out": True}
+    # A stale parent value is overridden; other parent keys survive.
+    assert manifest["wands_eval_corpus_exclusion"] == {
+        "wands_fully_held_out": True,
+        "audited_docs": 1,
+    }
 
 
 def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path: Path) -> None:
@@ -174,6 +190,7 @@ def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path
             },
             {"id": "d-wands-src", "text": "unrelated parent row", "source": "wands_train"},
         ],
+        extra_contrastive_negatives=["Title: oak dining table | Category: Dining"],
         extra_licenses={
             "leaked-parent": wands_ref,
             "wands_train": wands_ref,
@@ -216,7 +233,29 @@ def test_build_v5_filters_near_wands_queries_and_prunes_source_licenses(tmp_path
         set(manifest["source_licenses"]),
     ) == (0.6, 1, {"s", "esci-en"})
     assert "excluded" not in manifest
+    # The parent manifest omits this key entirely.
+    assert manifest["wands_eval_corpus_exclusion"]["wands_fully_held_out"] is True
     assert all(
         r["id"] not in {"d-leaked", "d-wands-doc", "d-wands-src"}
         for r in read_jsonl(output / "distill_corpus.jsonl")
     )
+    assert manifest["parent_rows_removed_by_current_eval_index"]["distill_corpus.jsonl"] == {
+        "rows": 1,
+        "negatives": 0,
+    }
+    assert manifest["parent_rows_removed_by_wands_exclusion"]["distill_corpus.jsonl"] == {
+        "rows": 2,
+        "negatives": 0,
+    }
+    assert manifest["parent_rows_removed_by_current_eval_index"]["contrastive_train.jsonl"] == {
+        "rows": 0,
+        "negatives": 0,
+    }
+    assert manifest["parent_rows_removed_by_wands_exclusion"]["contrastive_train.jsonl"] == {
+        "rows": 0,
+        "negatives": 1,
+    }
+    c1 = next(r for r in read_jsonl(output / "contrastive_train.jsonl") if r["id"] == "c1")
+    assert c1["negatives"] == ["Chattogram is a port city."]
+    assert c1["grades"] == [2]
+    assert c1["teacher_neg_scores"] == [1.5]

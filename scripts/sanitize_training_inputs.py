@@ -35,6 +35,16 @@ INPUTS = {
 }
 
 
+CORPUS_ID_PREFIX = "miracl-bn-corpus:"
+
+
+def _corpus_article_id(row_id: object) -> str | None:
+    """Article ID embedded in a ``[...:]miracl-bn-corpus:<article>#<n>`` row ID, if any."""
+    if not isinstance(row_id, str):
+        return None
+    return row_id.partition(CORPUS_ID_PREFIX)[2].partition("#")[0].strip() or None
+
+
 def clean_rows(
     path: Path,
     kind: str,
@@ -55,9 +65,12 @@ def clean_rows(
         if article_id is not None:
             if not isinstance(article_id, str) or not article_id.strip():
                 raise ValueError(f"{path}: article_id must be a nonblank Wikipedia page ID")
-            if article_id.strip().partition("#")[0] in index.held_out_articles:
-                removed["rows"] += 1
-                continue
+            article_id = article_id.strip().partition("#")[0]
+        else:
+            article_id = _corpus_article_id(row.get("id"))
+        if article_id in index.held_out_articles:
+            removed["rows"] += 1
+            continue
         if any(_blocked(row[key]) for key in keys):
             removed["rows"] += 1
             continue

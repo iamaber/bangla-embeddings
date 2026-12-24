@@ -33,7 +33,7 @@ from scripts.common import (  # noqa: E402
     write_jsonl,
     write_manifest,
 )
-from scripts.sanitize_training_inputs import INPUTS, sanitize  # noqa: E402
+from scripts.sanitize_training_inputs import INPUTS, clean_rows, sanitize  # noqa: E402
 
 DISTILL = INPUTS["distill"][0]
 DEFAULT_PARENT = DATA_DIR / "prepared" / "hillclimb-colab-scored-02"
@@ -125,11 +125,11 @@ def verify_prepared(directory: Path, root: Path = ROOT) -> dict[str, Any]:
     return manifest
 
 
-def _training_digests(parent: Path) -> set[bytes]:
+def _training_digests(rows_by_kind: dict[str, list[dict[str, Any]]]) -> set[bytes]:
     return {
         _digest(text)
-        for name, _ in INPUTS.values()
-        for row in iter_jsonl(parent / name)
+        for rows in rows_by_kind.values()
+        for row in rows
         for text in (*(row[f] for f in TEXT_FIELDS if f in row), *row.get("negatives", ()))
     }
 
@@ -168,6 +168,13 @@ def build_distill_corpus(
     if documents_sha256 != corpus_manifest["files"]["documents.jsonl"]["sha256"]:
         raise ValueError(f"{documents}: sha256 does not match its manifest")
 
+    parent_rows: dict[str, list[dict[str, Any]]] = {}
+    parent_removed: dict[str, dict[str, int]] = {}
+    for kind, (name, _) in INPUTS.items():
+        rem: Counter[str] = Counter()
+        parent_rows[kind] = list(clean_rows(parent / name, kind, index, rem))
+        parent_removed[name] = {"rows": rem["rows"], "negatives": rem["negatives"]}
+
     order: list[tuple[bytes, str, int]] = []
     with documents.open("rb") as inp:
         offset = 0
@@ -178,7 +185,7 @@ def build_distill_corpus(
             offset += len(line)
     order.sort()
 
-    seen = _training_digests(parent)
+    seen = _training_digests(parent_rows)
     excluded: Counter[str] = Counter()
     added: list[dict[str, str]] = []
     scanned = 0
@@ -215,7 +222,12 @@ def build_distill_corpus(
         raise ValueError(f"only {len(added)} clean passages available; {passages} requested")
 
     manifest = json.loads(json.dumps(parent_manifest))
-    manifest["source_licenses"][label] = manifest_ref(corpus_manifest_path, root)
+    all_licenses = {
+        **parent_manifest["source_licenses"],
+        label: manifest_ref(corpus_manifest_path, root),
+    }
+    manifest["eval_items"] = len(index.items)
+    manifest["held_out_miracl_articles"] = len(index.held_out_articles)
     manifest["distill_expansion"] = {
         "parent": parent.name,
         "parent_manifest_sha256": sha256_file(parent / "manifest.json"),
@@ -232,26 +244,30 @@ def build_distill_corpus(
         "excluded": dict(sorted(excluded.items())),
         "held_out_miracl_articles": len(index.held_out_articles),
         "eval_items": len(index.items),
+        "parent_rows_removed_by_current_eval_index": parent_removed,
     }
 
+    input_names = {name for name, _ in INPUTS.values()}
+    datasets = {
+        kind: ([*rows, *added] if kind == "distill" else rows) for kind, rows in parent_rows.items()
+    }
+    if any(not rows for rows in datasets.values()):
+        raise ValueError("refusing to publish an empty training input")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".distill-corpus-", dir=output.parent) as temporary:
         staged = Path(temporary)
         for path in sorted(parent.iterdir()):
-            if path.is_file() and path.name != "manifest.json":
+            if path.is_file() and path.name != "manifest.json" and path.name not in input_names:
                 shutil.copy2(path, staged / path.name)
-        with (staged / DISTILL).open("ab") as out:
-            for row in added:
-                out.write(
-                    (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-                )
-        sources = Counter(manifest["files"][DISTILL]["retained_sources"])
-        sources[label] = len(added)
-        manifest["files"][DISTILL] = {
-            "records": sources.total(),
-            "retained_sources": dict(sorted(sources.items())),
-            "sha256": sha256_file(staged / DISTILL),
-        }
+        manifest["files"] = {}
+        for kind, rows in datasets.items():
+            name = INPUTS[kind][0]
+            meta = write_jsonl(staged / name, rows)
+            manifest["files"][name] = {
+                **meta,
+                "retained_sources": dict(sorted(Counter(r["source"] for r in rows).items())),
+            }
+        manifest["source_licenses"] = prune_source_licenses(manifest["files"], all_licenses)
         verify_zero_leakage(staged, index, label)
         staged.chmod(0o755)
         write_manifest(staged / "manifest.json", manifest)
