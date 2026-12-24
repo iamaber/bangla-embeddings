@@ -135,6 +135,8 @@ def render_markdown(reports: Sequence[Mapping[str, Any]]) -> str:
                 present = {h for h in hashes if h}
                 if len(present) > 1:
                     mismatched.append(key)
+                # Corpus/qrels hashes only warn if at least one report records them,
+                # avoiding noisy warnings when comparing legacy reports.
                 elif any(not h for h in hashes) and (field == "query_file_sha256" or present):
                     unknown.append(key)
             if mismatched:

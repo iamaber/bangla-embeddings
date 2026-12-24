@@ -449,3 +449,5 @@ def test_eval_and_benchmark_suite_cli_hybrid_flags(
     ]
     benchmark_suite.main(cli_args(**common, bm25_weight=0.25))
     assert (tmp_path / "toy-model__fast__bm25w0.25.json").is_file()
+    benchmark_suite.main(cli_args(**common, bm25_weight=0.25, bm25_k1=1.2, bm25_b=0.6))
+    assert (tmp_path / "toy-model__fast__bm25w0.25_k11.2_b0.6.json").is_file()
