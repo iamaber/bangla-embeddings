@@ -163,7 +163,7 @@ Fairness notes:
 | intfloat/multilingual-e5-base | 277.5M | 192.0M | 1,112 MB | 29.6 ms |
 | **iamaber/banglatok-embed-base** | **106.8M** | **21.3M** | **427 MB** | **32.9 ms** |
 
-Parameter counts exclude the unused pooling layer (`e5-large` is 559.9M with pooler). Single-query `miracl-bn p50` timings come from separate Colab L4 benchmark runs and are indicative only (for example, `bge-m3` measured 77.0 ms on native `miracl-bn-dev` and 41.5 ms on the synthetic track over the same corpus).
+Parameter counts exclude the unused pooling layer (`e5-large` is 559.9M with pooler). Single-query `miracl-bn p50` timings come from separate Colab L4 benchmark runs and are indicative only (for example, `bge-m3` measured 77.0 ms on native `miracl-bn-dev` and 41.5 ms on the synthetic track over the same corpus; `e5-base` is listed at 29.6 ms from `baseline-e5-base.json`, whereas `colab-repro-e5-base.json` measured 70.0 ms on the same benchmark, so the 29.6 ms vs 32.9 ms ordering against `banglatok-embed-base` is within cross-session noise).
 
 On Apple M5 MPS with `fp16`, `banglatok-embed-base` with hybrid BM25 (`w=0.10`) takes 6.5 to 8.0 ms p50 per query on the `belebele-bn` and `indicqa-bn-eval` corpora, which hold 250 to 488 documents.
 
@@ -186,6 +186,8 @@ flowchart LR
 | Stage 2a (Bengali specialist) | Listwise KL from `BAAI/bge-reranker-v2-m3`, `kd_temperature=4.0`, `info_nce_weight=0.05`, `max_length=384` |
 | Stage 2b (English specialist) | Listwise KL from `BAAI/bge-reranker-v2-m3`, 54.5k ESCI graded pools, `kd_temperature=2.0` |
 | Stage 3 (Checkpoint soup) | Linear weight average: 0.35 Stage-1 anchor + 0.35 Bengali + 0.30 English (`scripts/soup_checkpoints.py`) |
+
+Note on teacher precision: `--teacher-dtype fp32` now genuinely disables student mixed-precision autocast during teacher forward passes (`scripts/distill_student.py`, `scripts/train_teacher.py`). Earlier manifests that recorded `fp32` actually ran teacher forwards under student autocast when student precision was `bf16` or `fp16`, so pure `fp32` teacher passes on `HEAD` will be slower and use more memory unless `--teacher-dtype bf16` is passed, which requires a bf16-capable CUDA GPU (SM >= 8.0).
 
 <details>
 <summary>Script-gated BM25 design notes</summary>
