@@ -260,27 +260,126 @@ def test_stored_mode_trains_tiny_student_and_handles_null_scores(
         "skip_banglish": False,
     }
 
-    # Stored mode must fail fast if zero rows have eligible stored scores.
+    # Stored mode must fail fast before loading the student when no eligible rows exist.
+    monkeypatch.setattr(
+        train_student_contrastive,
+        "load_student_checkpoint",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must fail before loading student")),
+    )
     no_scores = tmp_path / "unscored.jsonl"
     write_jsonl(no_scores, [c_row("u1", "বাংলা প্রশ্ন", "সঠিক উত্তর", ["ভুল ১"])])
-    with pytest.raises(ValueError, match="0 eligible scored rows"):
-        train_student_contrastive.main(
-            cli_args(
-                output_dir=tmp_path / "out-empty",
-                train_data=no_scores,
-                student=student_dir,
-                teacher_scores="stored",
-                listwise_kd_weight=1.0,
-                max_negatives=2,
-                batch_size=1,
-                grad_accum_steps=1,
-                epochs=1,
-                max_steps=1,
-                max_length=16,
-                device="cpu",
-                precision="fp32",
+    banglish_only = tmp_path / "banglish_only.jsonl"
+    write_jsonl(
+        banglish_only,
+        [
+            c_row(
+                "b1",
+                "bangla proshno",
+                "sothik uttor",
+                ["bhul 1"],
+                lang="banglish",
+                teacher_pos_score=4.0,
+                teacher_neg_scores=[1.0],
             )
+        ],
+    )
+    for bad_path, extra in ((no_scores, {}), (banglish_only, {"teacher_skip_banglish": True})):
+        with pytest.raises(ValueError, match="0 eligible scored rows"):
+            train_student_contrastive.main(
+                cli_args(
+                    output_dir=tmp_path / "out-empty",
+                    train_data=bad_path,
+                    student=student_dir,
+                    teacher_scores="stored",
+                    listwise_kd_weight=1.0,
+                    max_negatives=2,
+                    batch_size=1,
+                    grad_accum_steps=1,
+                    epochs=1,
+                    max_steps=1,
+                    max_length=16,
+                    device="cpu",
+                    precision="fp32",
+                    **extra,
+                )
+            )
+
+
+def test_teacher_calls_disable_autocast_while_student_stays_under_autocast() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.distill_student import Teacher, distillation_batch_loss
+    from scripts.train_teacher import contrastive_batch_loss
+
+    class StubTok:
+        model_max_length = 16
+
+        def __call__(self, texts, **_kwargs):
+            ids = torch.tensor([[len(t), idx + 1] for idx, t in enumerate(texts)], dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    class StubEncoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 4)
+            self.calls: list[tuple[bool, torch.dtype]] = []
+
+        def forward(self, input_ids, attention_mask):
+            x = input_ids.float().unsqueeze(-1).expand(-1, -1, 4)
+            out = self.proj(x)
+            self.calls.append((torch.is_autocast_enabled("cpu"), out.dtype))
+            return SimpleNamespace(last_hidden_state=out)
+
+    torch.manual_seed(0)
+    student, teacher = StubEncoder(), StubEncoder().requires_grad_(False).eval()
+    tok = StubTok()
+
+    def assert_isolated(run_loss) -> None:
+        student.calls.clear()
+        teacher.calls.clear()
+        student.zero_grad()
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            loss = run_loss()
+        loss.backward()
+        assert student.calls and all(
+            enabled and dtype == torch.bfloat16 for enabled, dtype in student.calls
         )
+        assert teacher.calls and all(
+            not enabled and dtype == torch.float32 for enabled, dtype in teacher.calls
+        )
+        assert (
+            student.proj.weight.grad is not None and torch.isfinite(student.proj.weight.grad).all()
+        )
+
+    c_rows = [c_row("0", "q0", "p0", ["n0"]), c_row("1", "q1", "p1", ["n1"])]
+    assert_isolated(
+        lambda: contrastive_batch_loss(
+            student,
+            tok,
+            c_rows,
+            device="cpu",
+            max_length=16,
+            temperature=0.05,
+            max_negatives=2,
+            teacher=(teacher, tok),
+            margin_mse_weight=1.0,
+        )
+    )
+    assert_isolated(
+        lambda: distillation_batch_loss(
+            student,
+            tok,
+            [Teacher(teacher, tok, "mean", 1.0, "none")],
+            [{"text": "বাংলা প্রশ্ন"}, {"text": "দ্বিতীয় প্রশ্ন"}],
+            [0, 1],
+            device="cpu",
+            max_length=16,
+            projection=None,
+            prefix_mode="none",
+            mse_weight=1.0,
+            cos_weight=0.0,
+            sim_weight=0.0,
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -338,10 +437,17 @@ def test_jsonl_data_validates_teacher_score_fields_symmetrically(tmp_path: Path)
                 "teacher_pos_score": 2.0,
                 "teacher_neg_scores": [],
             },
+            {
+                **base,
+                "id": "5",
+                "lang": "banglish",
+                "teacher_pos_score": 3.0,
+                "teacher_neg_scores": [0.5, -1.0],
+            },
         ],
     )
     with open_jsonl(valid, schema="contrastive") as data:
-        assert len(data) == 4
+        assert len(data) == 5 and data.scored_rows == 2 and data.scored_non_banglish_rows == 1
 
     for idx, (extra, match) in enumerate(
         [
@@ -469,9 +575,7 @@ def test_score_reranker_drops_failed_and_low_best_rows(
     torch = pytest.importorskip("torch")
     from scripts import train_teacher
 
-    miner_stub = SimpleNamespace(
-        config=SimpleNamespace(hidden_size=2), eval=lambda: None
-    )
+    miner_stub = SimpleNamespace(config=SimpleNamespace(hidden_size=2), eval=lambda: None)
     monkeypatch.setattr(
         train_teacher, "load_hf", lambda *a, **k: (miner_stub, object(), {"model_id": "m"})
     )
@@ -497,10 +601,7 @@ def test_score_reranker_drops_failed_and_low_best_rows(
     mined_rows = read_jsonl(mined_out)
     assert mined_rows[0]["negatives"][0] == long_clean and "grades" not in mined_rows[0]
     mined_m = read_json(tmp_path / "mined.manifest.json")
-    assert (
-        mined_m["counts"]["mined_candidates_added"] == 1
-        and mined_m["filters"]["max_rows"] == 1
-    )
+    assert mined_m["counts"]["mined_candidates_added"] == 1 and mined_m["filters"]["max_rows"] == 1
 
     # Empty mining pool exits before loading the miner model.
     monkeypatch.setattr(

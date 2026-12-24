@@ -90,26 +90,11 @@ def main(argv: list[str] | None = None) -> None:
     if (args.listwise_kd_weight or args.info_nce_weight != 1.0) and not stored_scores:
         parser.error("--listwise-kd-weight and --info-nce-weight need --teacher-scores stored")
 
-    torch = _require_torch()
-    parent = load_student_checkpoint(args.student, parser)
-    model, tokenizer = parent.model, parent.tokenizer
-    runtime = prepare_training(args.device, args.precision, args.seed)
-    model.to(device=runtime[0], dtype=torch.float32)
     prefixes = E5_PREFIXES if args.prefix_mode == "e5" else ("", "")
     teacher_prefixes = E5_PREFIXES if args.teacher_prefix_mode == "e5" else ("", "")
 
     with ExitStack() as stack:
         data = stack.enter_context(open_jsonl(args.train_data, schema="contrastive"))
-        anchors = (
-            stack.enter_context(open_jsonl(args.english_anchor, schema="anchor"))
-            if args.english_anchor is not None and args.english_retention_weight
-            else None
-        )
-        retention = (
-            make_anchor_retention(model, tokenizer, anchors, args, runtime, prefixes=prefixes)
-            if anchors is not None
-            else None
-        )
         teacher = teacher_info = None
         if stored_scores:
             scored_count = (
@@ -134,7 +119,22 @@ def main(argv: list[str] | None = None) -> None:
                 "info_nce_weight": args.info_nce_weight,
                 "skip_banglish": args.teacher_skip_banglish,
             }
-        elif args.margin_mse_weight:
+        torch = _require_torch()
+        parent = load_student_checkpoint(args.student, parser)
+        model, tokenizer = parent.model, parent.tokenizer
+        runtime = prepare_training(args.device, args.precision, args.seed)
+        model.to(device=runtime[0], dtype=torch.float32)
+        anchors = (
+            stack.enter_context(open_jsonl(args.english_anchor, schema="anchor"))
+            if args.english_anchor is not None and args.english_retention_weight
+            else None
+        )
+        retention = (
+            make_anchor_retention(model, tokenizer, anchors, args, runtime, prefixes=prefixes)
+            if anchors is not None
+            else None
+        )
+        if not stored_scores and args.margin_mse_weight:
             t_dtype = resolve_teacher_dtype(args.teacher_dtype, runtime[0])
             t_model, t_tok, t_info = load_hf(
                 args.teacher, args.teacher_revision, device=runtime[0], dtype=t_dtype
